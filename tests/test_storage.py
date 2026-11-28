@@ -1800,7 +1800,7 @@ def test_s3_parallel_reader_closes_every_range_body():
 def test_s3_parallel_reader_stops_fetching_once_closed():
     client = _FakeObject(os.urandom(2000), delay=0.02)
     with _stream(client, threads=2, chunk=10) as r:
-        assert len(_drain_n(r, 40)) == 40  # past the switch to ranges
+        assert len(_drain_n(r, 40)) == 40  # a few ranges in
     time.sleep(0.2)  # whatever was already on the wire has finished by now
     asked = len(client.ranges)
     time.sleep(0.2)
