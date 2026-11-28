@@ -1687,6 +1687,7 @@ class _FakeObject:
         fail_at=None,
         short_at=None,
         other_etag_from=None,
+        total=None,
     ):
         import threading
 
@@ -1695,6 +1696,8 @@ class _FakeObject:
         self.fail_at = fail_at
         self.short_at = short_at
         self.other_etag_from = other_etag_from
+        self.total = len(data) if total is None else total  # as Content-Range reports it
+        self.heads = 0
         self.lock = threading.Lock()
         self.ranges: list[tuple[int, int]] = []
         self.in_flight = 0
@@ -1702,6 +1705,7 @@ class _FakeObject:
         self.bodies: list[_RangeBody] = []
 
     def head_object(self, **_):
+        self.heads += 1
         return {"ContentLength": len(self.data), "ETag": '"v1"'}
 
     def get_object(self, *, Range, **_):
@@ -1723,16 +1727,22 @@ class _FakeObject:
             body = _RangeBody(chunk)
             with self.lock:
                 self.bodies.append(body)
-            return {"Body": body, "ETag": etag}
+            return {
+                "Body": body,
+                "ETag": etag,
+                "ContentRange": f"bytes {start}-{start + len(chunk) - 1}/{self.total}",
+            }
         finally:
             with self.lock:
                 self.in_flight -= 1
 
 
-def _stream(client, *, threads=3, chunk=10):
-    return S3Blob(
-        "b", "k", client=client, read_threads=threads, read_chunk_size=chunk
-    ).open_stream()
+def _stream(client, *, threads=3, chunk=10, size=None):
+    """Open a reader; the size is known (as a restore's size hint is) unless *size* is 0."""
+    size = len(client.data) if size is None else size
+    return S3Blob("b", "k", client=client, read_threads=threads, read_chunk_size=chunk).open_stream(
+        size
+    )
 
 
 def _drain(reader, step):
@@ -1761,6 +1771,23 @@ def test_s3_parallel_reader_fetches_each_range_once_with_threads_in_flight():
     assert ranges[0][0] == 0 and ranges[-1][1] == len(data) - 1
     assert [b + 1 for _, b in ranges[:-1]] == [a for a, _ in ranges[1:]]
     assert 2 <= client.max_in_flight <= 3
+
+
+def test_s3_parallel_reader_asks_for_the_size_only_when_it_is_not_known():
+    data = os.urandom(55)
+    client = _FakeObject(data)
+    with _stream(client) as r:
+        assert _drain(r, 7) == data
+    assert client.heads == 0
+    with _stream(client, size=0) as r:
+        assert _drain(r, 7) == data
+    assert client.heads == 1
+
+
+def test_s3_parallel_reader_notices_an_object_that_changed_size():
+    client = _FakeObject(os.urandom(100), total=120)  # the store says the object is longer now
+    with _stream(client, threads=2, chunk=10) as r, pytest.raises(OSError, match="changed while"):
+        _drain(r, 5)
 
 
 def test_s3_parallel_reader_closes_every_range_body():

@@ -240,7 +240,7 @@ and out of `ps` output.
 | `AWS_REGION`                     | Defaults to `us-east-1` when unset (most Ceph/MinIO accept it)  |
 | `AWS_S3_VERIFY_SSL`              | `false` to disable TLS verify, or a path to a CA bundle         |
 | `PGFANOUT_S3_UPLOAD_THREADS`     | Background upload threads per part file, 0-8, default 2 (below) |
-| `PGFANOUT_S3_READ_THREADS`       | S3 connections per part file on restore, default 2 (below) |
+| `PGFANOUT_S3_READ_THREADS`       | S3 connections per part file on restore, default 2 (below)      |
 
 Credentials are also read from `~/.aws/credentials` if not set
 explicitly — boto3's default chain applies.
@@ -263,13 +263,14 @@ A restore reads each part file back as one GET stream, which S3 serves at about
 (a default 4-part restore of a 12 GB table took 33s from S3 against 19s from local
 disk). An S3 part is therefore read with ranged GETs of 16 MiB over several
 connections, handed to `psql` in order. `PGFANOUT_S3_READ_THREADS` sets how many
-connections each part file uses (default 2, no upper limit; 0 or 1 is one plain stream). Aim for
-about 8 connections in all on the test machine (a c6id.8xlarge): 4 for a 1-2 part
-restore, 2 for the default 4 parts. With 8 or more parts a plain stream per part already
-outruns what Postgres loads and the single Python process is the limit, so extra
-connections only add CPU; set it to 1 there. The best value depends on the hardware. Local files are read as before. Memory per part file is 16 MiB x (threads + 1).
-Every range must come from the same version of the object (its ETag is checked), and a short
-read is an error.
+connections each part file uses (default 2, no upper limit; 0 or 1 is one plain stream).
+On the test machine (a c6id.8xlarge) about 8 connections in all worked best: 4 for a
+1-2 part restore, 2 for the default 4 parts. With 8 or more parts a plain stream per
+part already outruns what Postgres loads and the single Python process is the limit, so
+extra connections only add CPU; set it to 1 there. The best value depends on the
+hardware. Local files are read as before. Memory per part file is 16 MiB x (threads + 1).
+Every range must come from the same version of the object (its ETag and the object size
+in `Content-Range` are checked), and a short read is an error.
 
 Every uploaded part carries a CRC32, which pgfanout computes itself (with
 `zlib`, in C) and sends as a plain header; a store that verifies it rejects a

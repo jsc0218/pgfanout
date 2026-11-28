@@ -941,7 +941,7 @@ def stream_source_to_subprocess(
     backs onto an open file) we hand the fd directly to ``Popen`` as
     ``stdin=`` so the subprocess reads from the file via its own libc
     syscalls — *zero* Python in the data path, no GIL traffic during
-    the load.  S3-backed sources (``_S3StreamReader``) and in-memory
+    the load.  S3-backed sources (``_S3StreamReader``, ``_S3ParallelReader``) and in-memory
     test sources fall back to a read/write loop because their bytes
     have to pass through Python anyway.
 

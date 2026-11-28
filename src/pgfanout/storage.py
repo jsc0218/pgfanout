@@ -52,10 +52,11 @@ class Blob(ABC):
     @abstractmethod
     def open_read(self) -> BinaryIO: ...
 
-    def open_stream(self) -> BinaryIO:
+    def open_stream(self, size: int = 0) -> BinaryIO:
         """Open for one sequential pass over the whole blob (a restore's data path).
 
         Same bytes as :meth:`open_read`; a backend may use several connections to keep up.
+        *size* is the blob's size if the caller already knows it (0 means unknown).
         """
         return self.open_read()
 
@@ -613,12 +614,13 @@ class _S3ParallelReader:
     One S3 GET stream is about 100 MB/s, slower than the Postgres COPY that consumes it,
     so the object is fetched as consecutive ranges over several connections and handed
     out in order. Memory is bounded by ``chunk_size x (threads + 1)``. Every range must
-    come from the same object version (its ETag is checked against the one ``HEAD``
-    returned), a short read is an error, and a failed range is raised by the ``read``
-    that needs it.
+    come from the same object version (its ETag must match the first range's, and the
+    total in its ``Content-Range`` the size), a short read is an error, and a failed
+    range is raised by the ``read`` that needs it. *size* is the object's size if the
+    caller knows it; with 0 the reader asks for it with a ``HEAD`` first.
     """
 
-    def __init__(self, client, bucket: str, key: str, chunk_size: int, threads: int):
+    def __init__(self, client, bucket: str, key: str, chunk_size: int, threads: int, size: int = 0):
         if chunk_size < 1 or threads < 1:
             raise ValueError("chunk_size and threads must be positive")
         self._client = client
@@ -627,8 +629,8 @@ class _S3ParallelReader:
         self._chunk = chunk_size
         self._threads = threads
         self._closed = False
-        self._size = 0
-        self._etag: str | None = None
+        self._size = size
+        self._etag: str | None = None  # that of the first range
         self._pool: ThreadPoolExecutor | None = None
         self._pending: deque[Future] = deque()
         self._next = 0
@@ -636,9 +638,9 @@ class _S3ParallelReader:
         self._pos = 0
 
     def __enter__(self) -> _S3ParallelReader:
-        head = self._client.head_object(Bucket=self._bucket, Key=self._key)
-        self._size = int(head["ContentLength"])
-        self._etag = head.get("ETag")
+        if self._size <= 0:
+            head = self._client.head_object(Bucket=self._bucket, Key=self._key)
+            self._size = int(head["ContentLength"])
         self._pool = ThreadPoolExecutor(
             max_workers=self._threads, thread_name_prefix="pgfanout-s3-get"
         )
@@ -647,7 +649,7 @@ class _S3ParallelReader:
 
     # -- ranged GETs --------------------------------------------------
 
-    def _fetch(self, start: int, end: int) -> bytes:
+    def _fetch(self, start: int, end: int) -> tuple[bytes, str | None, str | None]:
         resp = self._client.get_object(
             Bucket=self._bucket, Key=self._key, Range=f"bytes={start}-{end}"
         )
@@ -658,10 +660,17 @@ class _S3ParallelReader:
             body.close()
         if len(data) != end - start + 1:
             raise OSError(f"short read of s3://{self._bucket}/{self._key} at byte {start}")
-        etag = resp.get("ETag")
-        if self._etag and etag and etag != self._etag:
+        return data, resp.get("ETag"), resp.get("ContentRange")
+
+    def _check(self, etag: str | None, content_range: str | None) -> None:
+        """Every range must belong to the object the first one came from, at its size."""
+        total = content_range.rpartition("/")[2] if content_range else None
+        if (self._etag and etag and etag != self._etag) or (
+            total and total != "*" and total != str(self._size)
+        ):
             raise OSError(f"s3://{self._bucket}/{self._key} changed while it was being read")
-        return data
+        if self._etag is None:
+            self._etag = etag
 
     def _fill(self) -> None:
         while self._pool and len(self._pending) < self._threads and self._next < self._size:
@@ -676,7 +685,8 @@ class _S3ParallelReader:
             if self._pos >= len(self._buf):
                 if not self._pending:
                     break
-                self._buf = self._pending.popleft().result()
+                self._buf, etag, content_range = self._pending.popleft().result()
+                self._check(etag, content_range)
                 self._pos = 0
                 self._fill()
             take = (
@@ -772,13 +782,13 @@ class S3Blob(Blob):
         """
         return _S3StreamReader(self._get_client(), self._bucket, self._key)  # type: ignore[return-value]
 
-    def open_stream(self) -> BinaryIO:
+    def open_stream(self, size: int = 0) -> BinaryIO:
         """Read over several connections (see :class:`_S3ParallelReader`); a plain stream if off."""
         threads = self._read_threads
         if threads <= 1:
             return self.open_read()
         return _S3ParallelReader(  # type: ignore[return-value]
-            self._get_client(), self._bucket, self._key, self._read_chunk, threads
+            self._get_client(), self._bucket, self._key, self._read_chunk, threads, size
         )
 
     def size(self) -> int:

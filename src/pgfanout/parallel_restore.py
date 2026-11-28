@@ -374,7 +374,7 @@ def copy_part(
 
     start = time.time()
     try:
-        with source.open_stream() as src:
+        with source.open_stream(size) as src:
             stream_source_to_subprocess(
                 cmd,
                 src,
