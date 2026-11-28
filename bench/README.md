@@ -178,8 +178,9 @@ Reading them:
 - Absolute times move by about 10% from one machine or day to the next, so
   rerun the previous build on the same machine in the same session before
   calling a regression from these numbers alone.
-- The S3 restore rows predate the read-ahead of S3 parts (the restore of a
-  part is one GET stream of about 100 MB/s); refresh them when that merges.
+- The S3 restore rows were measured with one GET stream per part (about 100 MB/s
+  each), which is `PGFANOUT_S3_READ_THREADS=1`. With several connections per part
+  (the default is 2) a restore with 1 to 4 parts is faster; CI keeps the setting at 1.
 
 ## What the numbers mean
 
