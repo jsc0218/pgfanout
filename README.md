@@ -240,7 +240,7 @@ and out of `ps` output.
 | `AWS_REGION`                     | Defaults to `us-east-1` when unset (most Ceph/MinIO accept it)  |
 | `AWS_S3_VERIFY_SSL`              | `false` to disable TLS verify, or a path to a CA bundle         |
 | `PGFANOUT_S3_UPLOAD_THREADS`     | Background upload threads per part file, 0-8, default 2 (below) |
-| `PGFANOUT_S3_READ_THREADS`       | Parallel GETs per part file on restore, 0-4; unset picks it by part count (below) |
+| `PGFANOUT_S3_READ_THREADS`       | S3 connections per part file on restore, 0-4, default 2 (below) |
 
 Credentials are also read from `~/.aws/credentials` if not set
 explicitly — boto3's default chain applies.
@@ -261,12 +261,13 @@ that aborts incomplete multipart uploads. See `src/pgfanout/storage.py`.
 A restore reads each part file back as one GET stream, which S3 serves at about
 100 MB/s, so reading N parts is capped near N x 100 MB/s however fast the server is
 (a default 4-part restore of a 12 GB table took 33s from S3 against 19s from local
-disk). An S3 part is therefore read with ranged GETs of 16 MiB, several in flight, enough
-to keep about 8 streams going in all: 4 per part for 1-2 parts, 3 for 3, 2 for 4-7, and
-none (a plain stream) from 8 parts up, where the single Python process is the limit and
-extra threads only slow it down. The same restore took 22s, and a 2-part one 34s instead
-of 70-83s. Local files are read as before. `PGFANOUT_S3_READ_THREADS` sets the number of
-parallel GETs per part explicitly (`0` is a plain stream). Memory per part file is 16 MiB x (threads + 1).
+disk). An S3 part is therefore read with ranged GETs of 16 MiB over several
+connections, handed to `psql` in order. `PGFANOUT_S3_READ_THREADS` sets how many
+connections each part file uses (0-4, default 2; 0 or 1 is one plain stream). Aim for
+about 8 connections in all: 4 for a 1-2 part restore, 2 for the default 4 parts. With
+8 or more parts a plain stream per part already outruns what Postgres loads and the
+single Python process is the limit, so extra connections only add CPU; set it to 1
+there. Local files are read as before. Memory per part file is 16 MiB x (threads + 1).
 Every range must come from the same version of the object (its ETag is checked), and a short
 read is an error.
 

@@ -1813,40 +1813,36 @@ def test_s3_parallel_reader_treats_a_short_range_as_an_error():
             _drain(r, 5)
 
 
-@pytest.mark.parametrize(
-    ("parts", "threads"),
-    [(1, 4), (2, 4), (3, 3), (4, 2), (5, 2), (7, 2), (8, 1), (16, 1)],
-)
-def test_s3_parallel_reader_threads_follow_the_number_of_parts(parts, threads, monkeypatch):
-    from pgfanout.storage import _S3ParallelReader, _S3StreamReader
+def test_s3_read_threads_default(monkeypatch):
+    from pgfanout.storage import _S3ParallelReader
 
     monkeypatch.delenv(storage.S3_READ_THREADS_ENV, raising=False)
-    blob = S3Blob("b", "k", client=_FakeObject(b"x"))
-    reader = blob.open_stream(parts)
-    if threads == 1:
-        assert isinstance(reader, _S3StreamReader)  # a plain stream: no parallel reads
-    else:
-        assert isinstance(reader, _S3ParallelReader)
-        assert reader._threads == threads
+    reader = S3Blob("b", "k", client=_FakeObject(b"x")).open_stream()
+    assert isinstance(reader, _S3ParallelReader)
+    assert reader._threads == storage.S3_DEFAULT_READ_THREADS
 
 
-def test_s3_read_threads_env_overrides_the_part_count(monkeypatch):
+@pytest.mark.parametrize(("value", "threads"), [("0", None), ("1", None), ("2", 2), ("4", 4)])
+def test_s3_read_threads_env_sets_the_connections_per_part(value, threads, monkeypatch):
     from pgfanout.storage import _S3ParallelReader, _S3StreamReader
 
-    client = _FakeObject(b"x")
-    monkeypatch.setenv(storage.S3_READ_THREADS_ENV, "0")
-    assert isinstance(S3Blob("b", "k", client=client).open_stream(2), _S3StreamReader)
-    monkeypatch.setenv(storage.S3_READ_THREADS_ENV, "3")
-    reader = S3Blob("b", "k", client=client).open_stream(16)
-    assert isinstance(reader, _S3ParallelReader) and reader._threads == 3
+    monkeypatch.setenv(storage.S3_READ_THREADS_ENV, value)
+    reader = S3Blob("b", "k", client=_FakeObject(b"x")).open_stream()
+    if threads is None:
+        assert isinstance(reader, _S3StreamReader)  # a plain stream: no parallel reads
+    else:
+        assert isinstance(reader, _S3ParallelReader) and reader._threads == threads
+
+
+def test_s3_read_threads_env_is_validated(monkeypatch):
     for bad in ("x", "-1", str(storage.S3_MAX_READ_THREADS + 1)):
         monkeypatch.setenv(storage.S3_READ_THREADS_ENV, bad)
         with pytest.raises(ValueError, match=storage.S3_READ_THREADS_ENV):
-            S3Blob("b", "k", client=client)
+            S3Blob("b", "k", client=_FakeObject(b"x"))
 
 
 def test_open_stream_of_a_local_blob_is_a_plain_read(tmp_path):
     path = tmp_path / "part1.bin"
     path.write_bytes(b"abc" * 100)
-    with LocalBlob(str(path)).open_stream(4) as f:
+    with LocalBlob(str(path)).open_stream() as f:
         assert f.read() == b"abc" * 100

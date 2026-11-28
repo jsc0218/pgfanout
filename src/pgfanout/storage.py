@@ -52,11 +52,10 @@ class Blob(ABC):
     @abstractmethod
     def open_read(self) -> BinaryIO: ...
 
-    def open_stream(self, concurrency: int = 1) -> BinaryIO:
+    def open_stream(self) -> BinaryIO:
         """Open for one sequential pass over the whole blob (a restore's data path).
 
         Same bytes as :meth:`open_read`; a backend may use several connections to keep up.
-        *concurrency* is how many blobs the caller reads at the same time.
         """
         return self.open_read()
 
@@ -137,10 +136,11 @@ S3_UPLOAD_THREADS_ENV = "PGFANOUT_S3_UPLOAD_THREADS"
 # Reading a part back is one GET stream of about 100 MB/s, so a restore that reads N
 # parts moves about N x 100 MB/s from S3 whatever the server could take (a default
 # 4-part restore took 35s from S3 against 19s from local disk). The parts are therefore
-# read over several connections with ranged GETs, enough to keep about S3_READ_STREAMS streams
-# going in all, and none from that many parts up: past a few hundred MB/s the single
-# Python process is the limit, and more threads only slow it down.
-S3_READ_STREAMS = 8
+# read over several connections with ranged GETs. This is the number of connections per
+# part file; 0 or 1 reads one plain stream. More helps while few parts are loaded
+# together (4 connections for 1-2 parts, 2 for 4); past a few hundred MB/s in all the
+# single Python process is the limit and more connections only slow it down.
+S3_DEFAULT_READ_THREADS = 2
 S3_MAX_READ_THREADS = 4  # per part; stays inside botocore's default pool of 10 connections
 S3_READ_THREADS_ENV = "PGFANOUT_S3_READ_THREADS"
 S3_READ_CHUNK_SIZE = 16 << 20
@@ -214,16 +214,8 @@ def _upload_threads_from_env() -> int:
     )
 
 
-def _read_threads_from_env() -> int | None:
-    """The explicit number of read connections per part (0 = a plain stream), or None to pick by part count."""
-    if not (os.environ.get(S3_READ_THREADS_ENV) or "").strip():
-        return None
-    return _threads_from_env(S3_READ_THREADS_ENV, 0, S3_MAX_READ_THREADS)
-
-
-def _auto_read_threads(concurrency: int) -> int:
-    """Read connections per part so that about S3_READ_STREAMS streams run in all."""
-    return min(S3_MAX_READ_THREADS, -(-S3_READ_STREAMS // max(1, concurrency)))
+def _read_threads_from_env() -> int:
+    return _threads_from_env(S3_READ_THREADS_ENV, S3_DEFAULT_READ_THREADS, S3_MAX_READ_THREADS)
 
 
 def _crc32_b64(data) -> str:
@@ -736,8 +728,7 @@ class S3Blob(Blob):
         self._bucket = bucket
         self._key = key
         self._part_size = part_size
-        # None means: PGFANOUT_S3_READ_THREADS if set, else chosen by open_stream from the
-        # number of parts read together; 0 reads one plain stream.
+        # None means: PGFANOUT_S3_READ_THREADS, else the default; 0 or 1 reads one plain stream.
         self._read_threads = _read_threads_from_env() if read_threads is None else read_threads
         self._read_chunk = read_chunk_size
         # None means: PGFANOUT_S3_UPLOAD_THREADS, else the default.
@@ -769,15 +760,9 @@ class S3Blob(Blob):
         """
         return _S3StreamReader(self._get_client(), self._bucket, self._key)  # type: ignore[return-value]
 
-    def open_stream(self, concurrency: int = 1) -> BinaryIO:
-        """Read over several connections (see :class:`_S3ParallelReader`); a plain stream if off.
-
-        *concurrency* is how many blobs the caller reads at the same time; the fewer, the
-        more ranges each one keeps in flight.
-        """
+    def open_stream(self) -> BinaryIO:
+        """Read over several connections (see :class:`_S3ParallelReader`); a plain stream if off."""
         threads = self._read_threads
-        if threads is None:
-            threads = _auto_read_threads(concurrency)
         if threads <= 1:
             return self.open_read()
         return _S3ParallelReader(  # type: ignore[return-value]
