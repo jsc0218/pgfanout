@@ -1822,6 +1822,8 @@ def test_s3_parallel_reader_raises_a_failed_range_where_it_is_read():
         assert len(_drain_n(r, 40)) == 40  # everything before the failed range is fine
         with pytest.raises(ClientError, match="InternalError"):
             _drain(r, 5)
+        with pytest.raises(ClientError, match="InternalError"):  # it does not skip the range
+            r.read(5)
 
 
 def test_s3_parallel_reader_notices_an_object_replaced_while_it_is_read():

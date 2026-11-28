@@ -616,7 +616,8 @@ class _S3ParallelReader:
     out in order. Memory is bounded by ``chunk_size x (threads + 1)``. Every range must
     come from the same object version (its ETag must match the first range's, and the
     total in its ``Content-Range`` the size), a short read is an error, and a failed
-    range is raised by the ``read`` that needs it. *size* is the object's size if the
+    range is raised by the ``read`` that needs it, and by every later ``read`` too, so a
+    caller that catches it cannot go on and silently skip that range. *size* is the object's size if the
     caller knows it; with 0 the reader asks for it with a ``HEAD`` first.
     """
 
@@ -629,6 +630,7 @@ class _S3ParallelReader:
         self._chunk = chunk_size
         self._threads = threads
         self._closed = False
+        self._error: BaseException | None = None
         self._size = size
         self._etag: str | None = None  # that of the first range
         self._pool: ThreadPoolExecutor | None = None
@@ -685,8 +687,16 @@ class _S3ParallelReader:
             if self._pos >= len(self._buf):
                 if not self._pending:
                     break
-                self._buf, etag, content_range = self._pending.popleft().result()
-                self._check(etag, content_range)
+                try:
+                    self._buf, etag, content_range = self._pending.popleft().result()
+                    self._check(etag, content_range)
+                except BaseException as exc:
+                    self._error = exc
+                    self._buf = b""
+                    for future in self._pending:
+                        future.cancel()
+                    self._pending.clear()
+                    raise
                 self._pos = 0
                 self._fill()
             take = (
@@ -705,6 +715,8 @@ class _S3ParallelReader:
     def read(self, n: int = -1) -> bytes:
         if self._closed:
             raise ValueError("read from a closed reader")
+        if self._error is not None:
+            raise self._error
         n = -1 if n is None else n
         return self._read_ranges(n)
 
