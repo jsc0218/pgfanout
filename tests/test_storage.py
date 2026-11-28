@@ -1765,6 +1765,14 @@ def _drain(reader, step):
     return bytes(out)
 
 
+def _drain_n(reader, n):
+    """Read about *n* bytes, a few at a time, and stop."""
+    out = bytearray()
+    while len(out) < n and (chunk := reader.read(5)):
+        out += chunk
+    return bytes(out)
+
+
 @pytest.mark.parametrize("size", [0, 1, 9, 10, 11, 100, 107])
 @pytest.mark.parametrize("step", [None, 1, 7, 10, 33, 1000])
 def test_s3_parallel_reader_returns_the_object_in_order(size, step):
@@ -1820,13 +1828,6 @@ def test_s3_parallel_reader_stops_fetching_once_closed():
     assert len(client.ranges) == asked < 200
     with pytest.raises(ValueError, match="closed"):
         r.read(1)
-
-
-def _drain_n(reader, n):
-    out = bytearray()
-    while len(out) < n and (chunk := reader.read(5)):
-        out += chunk
-    return bytes(out)
 
 
 def test_s3_parallel_reader_raises_a_failed_range_where_it_is_read():
@@ -1899,6 +1900,30 @@ def test_s3_read_threads_env_is_validated(monkeypatch):
         monkeypatch.setenv(storage.S3_READ_THREADS_ENV, bad)
         with pytest.raises(ValueError, match=storage.S3_READ_THREADS_ENV):
             S3Blob("b", "k", client=_FakeObject(b"x"))
+
+
+def test_copy_part_reads_an_s3_part_through_the_parallel_reader_with_its_size(monkeypatch):
+    """The restore hands the part size it already has to the reader, so no HEAD is sent."""
+    from unittest.mock import MagicMock
+
+    from pgfanout import parallel_restore
+
+    data = os.urandom(95)
+    client = _FakeObject(data)
+    blob = S3Blob("b", "k", client=client, read_threads=3, read_chunk_size=10)
+    got = {}
+
+    def fake_relay(cmd, source, **kw):
+        got["bytes"] = _drain(source, 7)
+
+    monkeypatch.setattr(parallel_restore, "stream_source_to_subprocess", fake_relay)
+    conn = MagicMock()
+    conn.psql_args.return_value = ["psql"]
+    results: dict = {}
+    parallel_restore.copy_part(conn, '"public"."t"', blob, 1, results, len(data))
+    assert results[1]["status"] == "ok"
+    assert got["bytes"] == data
+    assert client.heads == 0 and client.ranges  # sized by the caller, read as ranges
 
 
 def test_open_stream_of_a_local_blob_is_a_plain_read(tmp_path):
