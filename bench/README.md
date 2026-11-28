@@ -178,9 +178,31 @@ Reading them:
 - Absolute times move by about 10% from one machine or day to the next, so
   rerun the previous build on the same machine in the same session before
   calling a regression from these numbers alone.
-- The S3 restore rows were measured with one GET stream per part (about 100 MB/s
-  each), which is `PGFANOUT_S3_READ_THREADS=1`. With several connections per part
-  (the default is 2) a restore with 1 to 4 parts is faster; CI keeps the setting at 1.
+- The S3 restore rows above were measured with one GET stream per part (about
+  100 MB/s each), which is `PGFANOUT_S3_READ_THREADS=1`. The next table shows
+  what several connections per part do; CI keeps the setting at 1.
+
+S3 restore with `PGFANOUT_S3_READ_THREADS` (commit `ef42a76`, same machine,
+`--size-mb 8000` as in the local table, so the restore columns compare with it).
+"1 conn" is one GET stream per part, "best" is the setting that was fastest for
+that worker count among 1, 2 and 4:
+
+| workers | dump | restore, 1 conn | best conn | restore, best | local restore |
+|---|---|---|---|---|---|
+| 1 | 34.0 (33.6-35.1) | 62.9 (60.9-63.6) | 4 | 31.0 (30.9-31.1) | 29.2 |
+| 2 | 18.1 (17.6-18.1) | 33.7 (32.0-34.2) | 4 | 17.8 (17.6-18.0) | 16.2 |
+| 4 | 10.0 (9.8-10.0) | 19.0 (18.5-20.5) | 2 | 12.0 (11.9-12.1) | 10.0 |
+| 8 | 7.2 (7.2-7.2) | 11.0 (10.6-11.7) | 1 | 11.0 (10.6-11.7) | 7.9 |
+| 16 | 7.6 (7.6-7.7) | 10.8 (10.8-10.8) | 1 | 10.8 (10.8-10.8) | 8.8 |
+| 32 | 8.8 (8.7-9.0) | 11.8 (11.7-12.7) | 1 | 11.8 (11.7-12.7) | 9.0 |
+
+- With 1 to 4 parts, extra connections cut the restore to 1.5-2.0x, close to
+  local; the rule of thumb is about 8 connections in all (4 for 1 or 2 parts,
+  2 for 4 parts). From 8 parts up the restore is limited by PostgreSQL and
+  more connections only slow it (at 8 workers: 11.0s with 1, 13.2s with 2,
+  15.4s with 4), so leave it at 1.
+- The best value depends on the hardware; measure it with
+  `PGFANOUT_S3_READ_THREADS=N bench.py --storage s3://...`.
 
 ## What the numbers mean
 
