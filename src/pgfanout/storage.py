@@ -616,9 +616,10 @@ class _S3ParallelReader:
     out in order. Memory is bounded by ``chunk_size x (threads + 1)``. Every range must
     come from the same object version (its ETag must match the first range's, and the
     total in its ``Content-Range`` the size), a short read is an error, and a failed
-    range is raised by the ``read`` that needs it, and by every later ``read`` too, so a
-    caller that catches it cannot go on and silently skip that range. *size* is the object's size if the
-    caller knows it; with 0 the reader asks for it with a ``HEAD`` first.
+    range is raised by the ``read`` that needs it and by every later ``read`` too, so a
+    caller that catches it cannot go on and silently skip that range. *size* is the
+    object's size if the caller knows it; with 0 the reader asks for it with a ``HEAD``
+    first.
     """
 
     def __init__(self, client, bucket: str, key: str, chunk_size: int, threads: int, size: int = 0):
