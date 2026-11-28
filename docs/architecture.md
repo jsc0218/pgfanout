@@ -56,9 +56,9 @@ about a third of the client CPU of an upload.
 
 On restore each part is read by `_S3ParallelReader`: one stream moves about 100 MB/s,
 less than a Postgres COPY takes, so the object is fetched as ranged GETs of 16 MiB over
-`PGFANOUT_S3_READ_THREADS` connections (default 2, 0-4; 0 or 1 is a plain stream) and
+`PGFANOUT_S3_READ_THREADS` connections (default 2, no upper limit; 0 or 1 is a plain stream) and
 handed to `psql` in order. The right value depends on how many parts are loaded together
-(about 8 connections in all: 4 for 1-2 parts, 2 for 4, 1 from 8 up), and is left to the
+(about 8 connections in all: 4 for 1-2 parts, 2 for 4, 1 from 8 up), and depends on the hardware, so it is left to the
 user. Local files are read as before.
 
 ## Common to both paths

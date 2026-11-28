@@ -137,11 +137,11 @@ S3_UPLOAD_THREADS_ENV = "PGFANOUT_S3_UPLOAD_THREADS"
 # parts moves about N x 100 MB/s from S3 whatever the server could take (a default
 # 4-part restore took 35s from S3 against 19s from local disk). The parts are therefore
 # read over several connections with ranged GETs. This is the number of connections per
-# part file; 0 or 1 reads one plain stream. More helps while few parts are loaded
-# together (4 connections for 1-2 parts, 2 for 4); past a few hundred MB/s in all the
-# single Python process is the limit and more connections only slow it down.
+# part file; 0 or 1 reads one plain stream. There is no upper limit: how many are useful
+# depends on the hardware and on how many parts are loaded together (about 8 in all
+# worked best on the test machine), and past a few hundred MB/s in all the single
+# Python process is the limit and more connections only slow it down.
 S3_DEFAULT_READ_THREADS = 2
-S3_MAX_READ_THREADS = 4  # per part; stays inside botocore's default pool of 10 connections
 S3_READ_THREADS_ENV = "PGFANOUT_S3_READ_THREADS"
 S3_READ_CHUNK_SIZE = 16 << 20
 
@@ -195,7 +195,7 @@ def _parse_s3_prefix(uri: str) -> tuple[str, str]:
     return bucket, prefix
 
 
-def _threads_from_env(name: str, default: int, maximum: int) -> int:
+def _threads_from_env(name: str, default: int, maximum: int | None = None) -> int:
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -203,8 +203,9 @@ def _threads_from_env(name: str, default: int, maximum: int) -> int:
         value = int(raw)
     except ValueError:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from None
-    if not 0 <= value <= maximum:
-        raise ValueError(f"{name} must be 0-{maximum}, got {value}")
+    if value < 0 or (maximum is not None and value > maximum):
+        limit = f"0-{maximum}" if maximum is not None else "0 or more"
+        raise ValueError(f"{name} must be {limit}, got {value}")
     return value
 
 
@@ -215,7 +216,7 @@ def _upload_threads_from_env() -> int:
 
 
 def _read_threads_from_env() -> int:
-    return _threads_from_env(S3_READ_THREADS_ENV, S3_DEFAULT_READ_THREADS, S3_MAX_READ_THREADS)
+    return _threads_from_env(S3_READ_THREADS_ENV, S3_DEFAULT_READ_THREADS)
 
 
 def _crc32_b64(data) -> str:
@@ -242,8 +243,12 @@ def make_s3_client(
     verify: object | None = None,
     aws_access_key_id: str | None = None,
     aws_secret_access_key: str | None = None,
+    max_pool_connections: int | None = None,
 ):
     """Construct a boto3 S3 client with Ceph-friendly defaults.
+
+    *max_pool_connections* raises botocore's pool of 10 connections when more threads
+    than that share the client.
 
     Configuration resolution order (first wins):
 
@@ -299,10 +304,15 @@ def make_s3_client(
         kwargs["aws_access_key_id"] = aws_access_key_id
     if aws_secret_access_key is not None:
         kwargs["aws_secret_access_key"] = aws_secret_access_key
+    config_args: dict = {}
     if _payload_signing_off(endpoint_url or os.environ.get("AWS_ENDPOINT_URL") or None):
+        config_args["s3"] = {"payload_signing_enabled": False}
+    if max_pool_connections:
+        config_args["max_pool_connections"] = max_pool_connections
+    if config_args:
         from botocore.config import Config
 
-        kwargs["config"] = Config(s3={"payload_signing_enabled": False})
+        kwargs["config"] = Config(**config_args)
 
     return boto3.client(**kwargs)
 
@@ -744,7 +754,9 @@ class S3Blob(Blob):
 
     def _get_client(self):
         if self._client is None:
-            self._client = make_s3_client()
+            # a thread per connection, plus a little room (botocore's pool is 10)
+            wanted = max(self._read_threads, self._upload_threads) + 2
+            self._client = make_s3_client(max_pool_connections=wanted if wanted > 10 else None)
         return self._client
 
     def open_write(self) -> BinaryIO:
