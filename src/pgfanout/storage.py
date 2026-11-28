@@ -8,8 +8,9 @@ Two backends are provided:
 
 * :class:`LocalBlob` — plain filesystem paths.  Default when *uri* has
   no scheme prefix; used by local dumps and the Docker test suite.
-* :class:`S3Blob` — streaming multipart upload / ``GetObject`` download
-  against any S3-compatible endpoint (AWS, Ceph RGW, MinIO, ...).
+* :class:`S3Blob` — streaming multipart upload / ``GetObject`` download (one stream, or
+  parallel ranged GETs for a restore) against any S3-compatible endpoint (AWS, Ceph RGW,
+  MinIO, ...).
   Does not touch local disk — useful for stateless compute nodes and
   for tables too large to stage.
 
@@ -739,7 +740,8 @@ class S3Blob(Blob):
     Writes use a streaming multipart upload so arbitrarily large blobs
     cost ``part_size * (upload_threads + 1)`` bytes of RAM at a time —
     never the whole object.
-    Reads wrap ``GetObject``'s streaming body.
+    Reads wrap ``GetObject``'s streaming body; :meth:`open_stream` (a restore's data
+    path) reads over several connections with ranged GETs instead.
 
     The client is constructed once via :func:`make_s3_client` (or passed
     in, which tests use).  Construction does one network round-trip at
