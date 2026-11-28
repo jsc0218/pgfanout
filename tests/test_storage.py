@@ -1659,6 +1659,19 @@ def test_s3_payload_signing_keeps_the_users_s3_settings(endpoint, no_endpoint_en
     assert client.meta.config.s3["addressing_style"] == "path"
 
 
+@pytest.mark.parametrize(("pool", "expected"), [(None, 10), (24, 24)])
+def test_s3_client_pool_size_keeps_the_unsigned_payload_option(pool, expected, no_endpoint_env):
+    """A bigger connection pool must not drop payload_signing_enabled (one Config for both)."""
+    client = make_s3_client(
+        endpoint_url="https://s3.example.invalid",
+        aws_access_key_id="AKIATEST",
+        aws_secret_access_key="secret",
+        max_pool_connections=pool,
+    )
+    assert client.meta.config.max_pool_connections == expected  # botocore's default is 10
+    assert client.meta.config.s3["payload_signing_enabled"] is False
+
+
 # ---------------------------------------------------------------------------
 # Parallel reader (a restore's S3 data path)
 # ---------------------------------------------------------------------------
