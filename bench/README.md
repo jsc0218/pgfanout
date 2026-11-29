@@ -180,14 +180,11 @@ Reading them:
 - Absolute times move by about 10% from one machine or day to the next, so
   rerun the previous build on the same machine in the same session before
   calling a regression from these numbers alone.
-- Restore from S3 with 1 to 4 parts is limited by one GET stream per part
-  (about 100 MB/s). Several connections per part (`PGFANOUT_S3_READ_THREADS`)
-  lift that: about 8 connections in all is the rule of thumb (4 for 1 or 2
-  parts, 2 for 4 parts). From 8 parts up the restore is limited by PostgreSQL
-  and more connections only slow it (6.2 GB dataset, 8 workers: 11.0s with 1,
-  13.2s with 2, 15.4s with 4), so leave it at 1. The best value depends on the
-  hardware; measure it with `PGFANOUT_S3_READ_THREADS=N bench.py --storage s3://...`.
-  CI keeps the setting at 1.
+- Restore from S3 with 1 to 4 parts gains from several connections per part;
+  from 8 parts up Postgres is the limit and more connections only slow it (6.2 GB
+  dataset, 8 workers: 11.0s with 1, 13.2s with 2, 15.4s with 4). The best value
+  depends on the hardware: measure it with
+  `PGFANOUT_S3_READ_THREADS=N bench.py --storage s3://...`. CI keeps it at 1.
 
 ## What the numbers mean
 

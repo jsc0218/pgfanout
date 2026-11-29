@@ -54,13 +54,10 @@ off for HTTPS endpoints, a client-wide setting): with our own checksum header
 botocore would otherwise SHA-256 every part for the request signature, which was
 about a third of the client CPU of an upload.
 
-On restore each part is read by `_S3ParallelReader`: one stream moves about 100 MB/s,
-less than a Postgres COPY takes, so the object is fetched as ranged GETs of 16 MiB over
-`PGFANOUT_S3_READ_THREADS` connections (default 2, no upper limit; 0 or 1 is a plain
-stream) and handed to `psql` in order. The right value depends on the hardware and on
-how many parts are loaded together (about 8 connections in all worked best on the test
-machine: 4 for 1-2 parts, 2 for 4, 1 from 8 up), so it is left to the user. Every range
-must match the first one's ETag and the object size. Local files are read as before.
+On restore each S3 part is read by `_S3ParallelReader`: ranged GETs of 16 MiB over
+`PGFANOUT_S3_READ_THREADS` connections, handed to `psql` in order, because one GET stream
+is slower than a Postgres COPY. Every range must match the first one's ETag and the
+object size. Local files are read as before. See the README for choosing the value.
 
 ## Common to both paths
 

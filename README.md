@@ -258,19 +258,14 @@ endpoint is down, or `s3:AbortMultipartUpload` is not allowed), the uploaded
 parts stay and keep accruing storage charges, so add a bucket lifecycle rule
 that aborts incomplete multipart uploads. See `src/pgfanout/storage.py`.
 
-A restore reads each part file back as one GET stream, which S3 serves at about
-100 MB/s, so reading N parts is capped near N x 100 MB/s however fast the server is
-(a default 4-part restore of a 12 GB table took 33s from S3 against 19s from local
-disk). An S3 part is therefore read with ranged GETs of 16 MiB over several
-connections, handed to `psql` in order. `PGFANOUT_S3_READ_THREADS` sets how many
-connections each part file uses (default 2, no upper limit; 0 or 1 is one plain stream).
-On the test machine (a c6id.8xlarge) about 8 connections in all worked best: 4 for a
-1-2 part restore, 2 for the default 4 parts. With 8 or more parts a plain stream per
-part already outruns what Postgres loads and the single Python process is the limit, so
-extra connections only add CPU; set it to 1 there. The best value depends on the
-hardware. Local files are read as before. Memory per part file is 16 MiB x (threads + 1).
-Every range must come from the same version of the object (its ETag and the object size
-in `Content-Range` are checked), and a short read is an error.
+A restore reads each S3 part as one GET stream, about 100 MB/s, which is slower than
+Postgres loads it when there are few parts. `PGFANOUT_S3_READ_THREADS` sets how many
+connections (ranged GETs of 16 MiB) read each part file: default 2, no upper limit, 0 or
+1 for one plain stream. The best value depends on the hardware; on a c6id.8xlarge about
+8 connections in all worked best (4 for 1-2 parts, 2 for 4 parts, 1 for 8 or more, where
+Postgres and the single Python process are the limit). Memory per part is 16 MiB x
+(connections + 1). Local files are read as before. Every range must match the first
+one's ETag and the object size, and a short read is an error.
 
 Every uploaded part carries a CRC32, which pgfanout computes itself (with
 `zlib`, in C) and sends as a plain header; a store that verifies it rejects a

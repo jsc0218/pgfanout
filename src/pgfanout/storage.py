@@ -135,14 +135,9 @@ S3_DEFAULT_UPLOAD_THREADS = 2
 S3_MAX_UPLOAD_THREADS = 8  # stays inside botocore's default pool of 10 connections
 S3_UPLOAD_THREADS_ENV = "PGFANOUT_S3_UPLOAD_THREADS"
 
-# Reading a part back is one GET stream of about 100 MB/s, so a restore that reads N
-# parts moves about N x 100 MB/s from S3 whatever the server could take (a default
-# 4-part restore took 35s from S3 against 19s from local disk). The parts are therefore
-# read over several connections with ranged GETs. This is the number of connections per
-# part file; 0 or 1 reads one plain stream. There is no upper limit: how many are useful
-# depends on the hardware and on how many parts are loaded together (about 8 in all
-# worked best on the test machine), and past a few hundred MB/s in all the single
-# Python process is the limit and more connections only slow it down.
+# Connections per part file on restore: one GET stream is only about 100 MB/s, less than
+# a Postgres COPY takes. 0 or 1 reads one plain stream. No upper limit; the useful value
+# depends on the hardware and on how many parts load together (see the README).
 S3_DEFAULT_READ_THREADS = 2
 S3_READ_THREADS_ENV = "PGFANOUT_S3_READ_THREADS"
 S3_READ_CHUNK_SIZE = 16 << 20
@@ -612,15 +607,11 @@ class _S3StreamReader:
 class _S3ParallelReader:
     """Sequential reader that keeps ``threads`` ranged GETs of ``chunk_size`` in flight.
 
-    One S3 GET stream is about 100 MB/s, slower than the Postgres COPY that consumes it,
-    so the object is fetched as consecutive ranges over several connections and handed
-    out in order. Memory is bounded by ``chunk_size x (threads + 1)``. Every range must
-    come from the same object version (its ETag must match the first range's, and the
-    total in its ``Content-Range`` the size), a short read is an error, and a failed
-    range is raised by the ``read`` that needs it and by every later ``read`` too, so a
-    caller that catches it cannot go on and silently skip that range. *size* is the
-    object's size if the caller knows it; with 0 the reader asks for it with a ``HEAD``
-    first.
+    The object is fetched as consecutive ranges and handed out in order; memory is
+    ``chunk_size x (threads + 1)``. Every range must match the first one's ETag and the
+    known size (``Content-Range``), a short read is an error, and a failed range is
+    raised by the ``read`` that needs it and by every later ``read``. *size* is the
+    object's size if the caller knows it; with 0 the reader sends a ``HEAD``.
     """
 
     def __init__(self, client, bucket: str, key: str, chunk_size: int, threads: int, size: int = 0):
