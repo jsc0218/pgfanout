@@ -240,6 +240,7 @@ and out of `ps` output.
 | `AWS_REGION`                     | Defaults to `us-east-1` when unset (most Ceph/MinIO accept it)  |
 | `AWS_S3_VERIFY_SSL`              | `false` to disable TLS verify, or a path to a CA bundle         |
 | `PGFANOUT_S3_UPLOAD_THREADS`     | Background upload threads per part file, 0-8, default 2 (below) |
+| `PGFANOUT_S3_READ_THREADS`       | S3 connections per part file on restore, default 2 (below)      |
 
 Credentials are also read from `~/.aws/credentials` if not set
 explicitly — boto3's default chain applies.
@@ -256,6 +257,15 @@ upload is aborted on a best-effort basis: if the abort call itself fails (the
 endpoint is down, or `s3:AbortMultipartUpload` is not allowed), the uploaded
 parts stay and keep accruing storage charges, so add a bucket lifecycle rule
 that aborts incomplete multipart uploads. See `src/pgfanout/storage.py`.
+
+A restore reads each S3 part as one GET stream, about 100 MB/s, which is slower than
+Postgres loads it when there are few parts. `PGFANOUT_S3_READ_THREADS` sets how many
+connections (ranged GETs of 16 MiB) read each part file: default 2, no upper limit, 0 or
+1 for one plain stream. The best value depends on the hardware; on a c6id.8xlarge about
+8 connections in all worked best (4 for 1-2 parts, 2 for 4 parts, 1 for 8 or more, where
+Postgres and the single Python process are the limit). Memory per part is 16 MiB x
+(connections + 1). Local files are read as before. Every range must match the first
+one's ETag and the object size, and a short read is an error.
 
 Every uploaded part carries a CRC32, which pgfanout computes itself (with
 `zlib`, in C) and sends as a plain header; a store that verifies it rejects a

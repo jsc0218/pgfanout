@@ -55,6 +55,8 @@ name: Benchmark
 #     (35-43% on a dedicated host), may not show: reverting it moved the S3 dump
 #     by -1.4% with versitygw and by +0.9% to +2.7% with SeaweedFS. Check that
 #     kind of change with bench.py --storage on a dedicated machine.
+#   * The S3 restore uses one GET stream per part (PGFANOUT_S3_READ_THREADS=1); the
+#     parallel reads, which only pay against real S3, are not measured by this job.
 #   * The dataset is one plain 795 MB table with no indexes, so it does not
 #     exercise index builds or many-table parallelism.
 #
@@ -267,6 +269,9 @@ jobs:
           AWS_ACCESS_KEY_ID: bench
           AWS_SECRET_ACCESS_KEY: bench
           AWS_REGION: us-east-1
+          # versitygw serves one stream faster than Postgres loads it, so parallel reads
+          # would only add overhead here; this guards the plain path.
+          PGFANOUT_S3_READ_THREADS: "1"
         run: |
           /tmp/venv-pr/bin/python -c "
           import boto3, os

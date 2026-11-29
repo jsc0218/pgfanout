@@ -8,8 +8,9 @@ Two backends are provided:
 
 * :class:`LocalBlob` — plain filesystem paths.  Default when *uri* has
   no scheme prefix; used by local dumps and the Docker test suite.
-* :class:`S3Blob` — streaming multipart upload / ``GetObject`` download
-  against any S3-compatible endpoint (AWS, Ceph RGW, MinIO, ...).
+* :class:`S3Blob` — streaming multipart upload / ``GetObject`` download (one stream, or
+  parallel ranged GETs for a restore) against any S3-compatible endpoint (AWS, Ceph RGW,
+  MinIO, ...).
   Does not touch local disk — useful for stateless compute nodes and
   for tables too large to stage.
 
@@ -51,6 +52,14 @@ class Blob(ABC):
 
     @abstractmethod
     def open_read(self) -> BinaryIO: ...
+
+    def open_stream(self, size: int = 0) -> BinaryIO:
+        """Open for one sequential pass over the whole blob (a restore's data path).
+
+        Same bytes as :meth:`open_read`; a backend may use several connections to keep up.
+        *size* is the blob's size if the caller already knows it (0 means unknown).
+        """
+        return self.open_read()
 
     @abstractmethod
     def size(self) -> int:
@@ -126,6 +135,13 @@ S3_DEFAULT_UPLOAD_THREADS = 2
 S3_MAX_UPLOAD_THREADS = 8  # stays inside botocore's default pool of 10 connections
 S3_UPLOAD_THREADS_ENV = "PGFANOUT_S3_UPLOAD_THREADS"
 
+# Connections per part file on restore: one GET stream is only about 100 MB/s, less than
+# a Postgres COPY takes. 0 or 1 reads one plain stream. No upper limit; the useful value
+# depends on the hardware and on how many parts load together (see the README).
+S3_DEFAULT_READ_THREADS = 2
+S3_READ_THREADS_ENV = "PGFANOUT_S3_READ_THREADS"
+S3_READ_CHUNK_SIZE = 16 << 20
+
 
 def is_s3_uri(uri: str) -> bool:
     """True if *uri* targets an S3 (or S3-compatible) endpoint.
@@ -176,17 +192,28 @@ def _parse_s3_prefix(uri: str) -> tuple[str, str]:
     return bucket, prefix
 
 
-def _upload_threads_from_env() -> int:
-    raw = (os.environ.get(S3_UPLOAD_THREADS_ENV) or "").strip()
+def _threads_from_env(name: str, default: int, maximum: int | None = None) -> int:
+    raw = (os.environ.get(name) or "").strip()
     if not raw:
-        return S3_DEFAULT_UPLOAD_THREADS
+        return default
     try:
         value = int(raw)
     except ValueError:
-        raise ValueError(f"{S3_UPLOAD_THREADS_ENV} must be an integer, got {raw!r}") from None
-    if not 0 <= value <= S3_MAX_UPLOAD_THREADS:
-        raise ValueError(f"{S3_UPLOAD_THREADS_ENV} must be 0-{S3_MAX_UPLOAD_THREADS}, got {value}")
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+    if value < 0 or (maximum is not None and value > maximum):
+        limit = f"0-{maximum}" if maximum is not None else "0 or more"
+        raise ValueError(f"{name} must be {limit}, got {value}")
     return value
+
+
+def _upload_threads_from_env() -> int:
+    return _threads_from_env(
+        S3_UPLOAD_THREADS_ENV, S3_DEFAULT_UPLOAD_THREADS, S3_MAX_UPLOAD_THREADS
+    )
+
+
+def _read_threads_from_env() -> int:
+    return _threads_from_env(S3_READ_THREADS_ENV, S3_DEFAULT_READ_THREADS)
 
 
 def _crc32_b64(data) -> str:
@@ -213,8 +240,12 @@ def make_s3_client(
     verify: object | None = None,
     aws_access_key_id: str | None = None,
     aws_secret_access_key: str | None = None,
+    max_pool_connections: int | None = None,
 ):
     """Construct a boto3 S3 client with Ceph-friendly defaults.
+
+    *max_pool_connections* raises botocore's pool of 10 connections when more threads
+    than that share the client.
 
     Configuration resolution order (first wins):
 
@@ -270,10 +301,15 @@ def make_s3_client(
         kwargs["aws_access_key_id"] = aws_access_key_id
     if aws_secret_access_key is not None:
         kwargs["aws_secret_access_key"] = aws_secret_access_key
+    config_args: dict = {}
     if _payload_signing_off(endpoint_url or os.environ.get("AWS_ENDPOINT_URL") or None):
+        config_args["s3"] = {"payload_signing_enabled": False}
+    if max_pool_connections:
+        config_args["max_pool_connections"] = max_pool_connections
+    if config_args:
         from botocore.config import Config
 
-        kwargs["config"] = Config(s3={"payload_signing_enabled": False})
+        kwargs["config"] = Config(**config_args)
 
     return boto3.client(**kwargs)
 
@@ -568,13 +604,135 @@ class _S3StreamReader:
         return False
 
 
+class _S3ParallelReader:
+    """Sequential reader that keeps ``threads`` ranged GETs of ``chunk_size`` in flight.
+
+    The object is fetched as consecutive ranges and handed out in order; memory is
+    ``chunk_size x (threads + 1)``. Every range must match the first one's ETag and the
+    known size (``Content-Range``), a short read is an error, and a failed range is
+    raised by the ``read`` that needs it and by every later ``read``. *size* is the
+    object's size if the caller knows it; with 0 the reader sends a ``HEAD``.
+    """
+
+    def __init__(self, client, bucket: str, key: str, chunk_size: int, threads: int, size: int = 0):
+        if chunk_size < 1 or threads < 1:
+            raise ValueError("chunk_size and threads must be positive")
+        self._client = client
+        self._bucket = bucket
+        self._key = key
+        self._chunk = chunk_size
+        self._threads = threads
+        self._closed = False
+        self._error: BaseException | None = None
+        self._size = size
+        self._etag: str | None = None  # that of the first range
+        self._pool: ThreadPoolExecutor | None = None
+        self._pending: deque[Future] = deque()
+        self._next = 0
+        self._buf = b""
+        self._pos = 0
+
+    def __enter__(self) -> _S3ParallelReader:
+        if self._size <= 0:
+            head = self._client.head_object(Bucket=self._bucket, Key=self._key)
+            self._size = int(head["ContentLength"])
+        self._pool = ThreadPoolExecutor(
+            max_workers=self._threads, thread_name_prefix="pgfanout-s3-get"
+        )
+        self._fill()
+        return self
+
+    # -- ranged GETs --------------------------------------------------
+
+    def _fetch(self, start: int, end: int) -> tuple[bytes, str | None, str | None]:
+        resp = self._client.get_object(
+            Bucket=self._bucket, Key=self._key, Range=f"bytes={start}-{end}"
+        )
+        body = resp["Body"]
+        try:
+            data = body.read()
+        finally:
+            body.close()
+        if len(data) != end - start + 1:
+            raise OSError(f"short read of s3://{self._bucket}/{self._key} at byte {start}")
+        return data, resp.get("ETag"), resp.get("ContentRange")
+
+    def _check(self, etag: str | None, content_range: str | None) -> None:
+        """Every range must belong to the object the first one came from, at its size."""
+        total = content_range.rpartition("/")[2] if content_range else None
+        if (self._etag and etag and etag != self._etag) or (
+            total and total != "*" and total != str(self._size)
+        ):
+            raise OSError(f"s3://{self._bucket}/{self._key} changed while it was being read")
+        if self._etag is None:
+            self._etag = etag
+
+    def _fill(self) -> None:
+        while self._pool and len(self._pending) < self._threads and self._next < self._size:
+            end = min(self._next + self._chunk, self._size) - 1
+            self._pending.append(self._pool.submit(self._fetch, self._next, end))
+            self._next = end + 1
+
+    def _read_ranges(self, n: int) -> bytes:
+        parts: list[bytes] = []
+        want = None if n < 0 else n
+        while want is None or want > 0:
+            if self._pos >= len(self._buf):
+                if not self._pending:
+                    break
+                try:
+                    self._buf, etag, content_range = self._pending.popleft().result()
+                    self._check(etag, content_range)
+                except BaseException as exc:
+                    self._error = exc
+                    self._buf = b""
+                    for future in self._pending:
+                        future.cancel()
+                    self._pending.clear()
+                    raise
+                self._pos = 0
+                self._fill()
+            take = (
+                len(self._buf) - self._pos
+                if want is None
+                else min(want, len(self._buf) - self._pos)
+            )
+            parts.append(self._buf[self._pos : self._pos + take])
+            self._pos += take
+            if want is not None:
+                want -= take
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    # -- file interface -----------------------------------------------------
+
+    def read(self, n: int = -1) -> bytes:
+        if self._closed:
+            raise ValueError("read from a closed reader")
+        if self._error is not None:
+            raise self._error
+        n = -1 if n is None else n
+        return self._read_ranges(n)
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._closed = True
+        pool, self._pool = self._pool, None
+        for future in self._pending:
+            future.cancel()
+        self._pending.clear()
+        self._buf = b""
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return False
+
+
 class S3Blob(Blob):
     """Backend for ``s3://bucket/key`` URIs.
 
     Writes use a streaming multipart upload so arbitrarily large blobs
     cost ``part_size * (upload_threads + 1)`` bytes of RAM at a time —
     never the whole object.
-    Reads wrap ``GetObject``'s streaming body.
+    Reads wrap ``GetObject``'s streaming body; :meth:`open_stream` (a restore's data
+    path) reads over several connections with ranged GETs instead.
 
     The client is constructed once via :func:`make_s3_client` (or passed
     in, which tests use).  Construction does one network round-trip at
@@ -590,10 +748,15 @@ class S3Blob(Blob):
         client=None,
         part_size: int = S3_DEFAULT_PART_SIZE,
         upload_threads: int | None = None,
+        read_threads: int | None = None,
+        read_chunk_size: int = S3_READ_CHUNK_SIZE,
     ):
         self._bucket = bucket
         self._key = key
         self._part_size = part_size
+        # None means: PGFANOUT_S3_READ_THREADS, else the default; 0 or 1 reads one plain stream.
+        self._read_threads = _read_threads_from_env() if read_threads is None else read_threads
+        self._read_chunk = read_chunk_size
         # None means: PGFANOUT_S3_UPLOAD_THREADS, else the default.
         self._upload_threads = (
             _upload_threads_from_env() if upload_threads is None else upload_threads
@@ -607,7 +770,9 @@ class S3Blob(Blob):
 
     def _get_client(self):
         if self._client is None:
-            self._client = make_s3_client()
+            # a thread per connection, plus a little room (botocore's pool is 10)
+            wanted = max(self._read_threads, self._upload_threads) + 2
+            self._client = make_s3_client(max_pool_connections=wanted if wanted > 10 else None)
         return self._client
 
     def open_write(self) -> BinaryIO:
@@ -622,6 +787,15 @@ class S3Blob(Blob):
         the whole object in memory.
         """
         return _S3StreamReader(self._get_client(), self._bucket, self._key)  # type: ignore[return-value]
+
+    def open_stream(self, size: int = 0) -> BinaryIO:
+        """Read over several connections (see :class:`_S3ParallelReader`); a plain stream if off."""
+        threads = self._read_threads
+        if threads <= 1:
+            return self.open_read()
+        return _S3ParallelReader(  # type: ignore[return-value]
+            self._get_client(), self._bucket, self._key, self._read_chunk, threads, size
+        )
 
     def size(self) -> int:
         try:

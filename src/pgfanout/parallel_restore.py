@@ -351,7 +351,9 @@ def copy_part(
     per-worker ``HeadObject`` round-trip on S3-backed restores —
     without the hint we'd issue N HEADs in parallel every time a set
     of parts is launched, just to print each part's size in the
-    "Starting" log line.  Zero means "unknown, stat it here".
+    "Starting" log line.  Zero means "unknown, stat it here".  The size also goes
+    to :meth:`storage.Blob.open_stream`, so the parallel S3 reader needs no
+    ``HeadObject`` of its own.
     """
     size = size_hint if size_hint else source.size()
     LOG.info("[part %d] %s (%.1f MB)", part_index, source.uri, size / 1e6)
@@ -374,7 +376,7 @@ def copy_part(
 
     start = time.time()
     try:
-        with source.open_read() as src:
+        with source.open_stream(size) as src:
             stream_source_to_subprocess(
                 cmd,
                 src,

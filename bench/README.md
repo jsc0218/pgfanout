@@ -156,16 +156,18 @@ Local disk (`--size-mb 8000`: a 6.2 GB database, a 5.75 GB dump):
 | 16 | 2.8 (2.8-2.8) | 8.8 (8.8-8.8) |
 | 32 | 2.9 (2.8-2.9) | 9.0 (8.9-9.1) |
 
-S3 (`--size-mb 20000`: a 15.4 GB database, a 14.4 GB dump):
+S3 (`--size-mb 20000`: a 15.4 GB database, a 14.4 GB dump). "1 conn" is one GET
+stream per part (`PGFANOUT_S3_READ_THREADS=1`); "tuned" is the best of 1, 2 and 4
+connections per part for that worker count, measured at commit `ad9839a`:
 
-| workers | dump | restore |
-|---|---|---|
-| 1 | 82.5 (82.4-83.1) | 171.0 (161.8-173.8) |
-| 2 | 42.5 (42.3-43.1) | 84.4 (79.6-85.0) |
-| 4 | 22.4 (22.1-22.7) | 44.1 (40.9-44.5) |
-| 8 | 15.0 (14.9-15.1) | 24.4 (24.4-25.6) |
-| 16 | 16.2 (16.1-16.3) | 24.0 (23.6-30.7) |
-| 32 | 17.5 (17.5-18.0) | 24.9 (24.7-25.0) |
+| workers | dump | restore, 1 conn | restore, tuned |
+|---|---|---|---|
+| 1 | 82.5 (82.4-83.1) | 171.0 (161.8-173.8) | 75.0 (75.0-79.0), 4 conn |
+| 2 | 42.5 (42.3-43.1) | 84.4 (79.6-85.0) | 41.6 (41.5-43.9), 4 conn |
+| 4 | 22.4 (22.1-22.7) | 44.1 (40.9-44.5) | 26.9 (26.6-27.4), 2 conn |
+| 8 | 15.0 (14.9-15.1) | 24.4 (24.4-25.6) | 24.4 (24.4-25.6), 1 conn |
+| 16 | 16.2 (16.1-16.3) | 24.0 (23.6-30.7) | 24.0 (23.6-30.7), 1 conn |
+| 32 | 17.5 (17.5-18.0) | 24.9 (24.7-25.0) | 24.9 (24.7-25.0), 1 conn |
 
 Reading them:
 
@@ -178,8 +180,11 @@ Reading them:
 - Absolute times move by about 10% from one machine or day to the next, so
   rerun the previous build on the same machine in the same session before
   calling a regression from these numbers alone.
-- The S3 restore rows predate the read-ahead of S3 parts (the restore of a
-  part is one GET stream of about 100 MB/s); refresh them when that merges.
+- Restore from S3 with 1 to 4 parts gains from several connections per part;
+  from 8 parts up Postgres is the limit and more connections only slow it (6.2 GB
+  dataset, 8 workers: 11.0s with 1, 13.2s with 2, 15.4s with 4). The best value
+  depends on the hardware: measure it with
+  `PGFANOUT_S3_READ_THREADS=N bench.py --storage s3://...`. CI keeps it at 1.
 
 ## What the numbers mean
 
