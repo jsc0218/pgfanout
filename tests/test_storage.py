@@ -1250,7 +1250,9 @@ def test_s3_upload_threads_env(monkeypatch):
     assert S3Blob("b", "k", client=object())._upload_threads == 4
     # an explicit argument wins over the environment
     assert S3Blob("b", "k", client=object(), upload_threads=2)._upload_threads == 2
-    for bad in ("x", "-1", str(storage.S3_MAX_UPLOAD_THREADS + 1)):
+    monkeypatch.setenv(storage.S3_UPLOAD_THREADS_ENV, "16")  # no upper limit
+    assert S3Blob("b", "k", client=object())._upload_threads == 16
+    for bad in ("x", "-1"):
         monkeypatch.setenv(storage.S3_UPLOAD_THREADS_ENV, bad)
         with pytest.raises(ValueError, match=storage.S3_UPLOAD_THREADS_ENV):
             S3Blob("b", "k", client=object())
@@ -1883,6 +1885,15 @@ def test_s3_read_threads_have_no_upper_limit(monkeypatch):
     monkeypatch.setenv(storage.S3_READ_THREADS_ENV, "16")
     reader = S3Blob("b", "k", client=_FakeObject(b"x")).open_stream()
     assert isinstance(reader, _S3ParallelReader) and reader._threads == 16
+
+
+def test_s3_client_pool_grows_with_the_upload_threads(monkeypatch):
+    seen = []
+    monkeypatch.setattr(storage, "make_s3_client", lambda **kw: seen.append(kw) or object())
+    monkeypatch.setenv(storage.S3_READ_THREADS_ENV, "1")
+    monkeypatch.setenv(storage.S3_UPLOAD_THREADS_ENV, "16")
+    S3Blob("b", "k")._get_client()
+    assert seen == [{"max_pool_connections": 18}]
 
 
 def test_s3_client_pool_grows_with_the_read_threads(monkeypatch):

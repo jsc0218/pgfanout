@@ -130,9 +130,8 @@ S3_DEFAULT_PART_SIZE = 16 * 1024 * 1024
 # next part from ``psql`` while the previous one is on the wire. This is the
 # number of such threads per part file; 0 uploads in the writing thread (each
 # part blocks the reader until S3 has it). It is also the number of parts that
-# can be in flight, so RAM per part file is part_size * (threads + 1).
+# can be in flight, so RAM per part file is part_size * (threads + 1). No upper limit.
 S3_DEFAULT_UPLOAD_THREADS = 2
-S3_MAX_UPLOAD_THREADS = 8  # stays inside botocore's default pool of 10 connections
 S3_UPLOAD_THREADS_ENV = "PGFANOUT_S3_UPLOAD_THREADS"
 
 # Connections per part file on restore: one GET stream is only about 100 MB/s, less than
@@ -192,7 +191,7 @@ def _parse_s3_prefix(uri: str) -> tuple[str, str]:
     return bucket, prefix
 
 
-def _threads_from_env(name: str, default: int, maximum: int | None = None) -> int:
+def _threads_from_env(name: str, default: int) -> int:
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -200,16 +199,13 @@ def _threads_from_env(name: str, default: int, maximum: int | None = None) -> in
         value = int(raw)
     except ValueError:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from None
-    if value < 0 or (maximum is not None and value > maximum):
-        limit = f"0-{maximum}" if maximum is not None else "0 or more"
-        raise ValueError(f"{name} must be {limit}, got {value}")
+    if value < 0:
+        raise ValueError(f"{name} must be 0 or more, got {value}")
     return value
 
 
 def _upload_threads_from_env() -> int:
-    return _threads_from_env(
-        S3_UPLOAD_THREADS_ENV, S3_DEFAULT_UPLOAD_THREADS, S3_MAX_UPLOAD_THREADS
-    )
+    return _threads_from_env(S3_UPLOAD_THREADS_ENV, S3_DEFAULT_UPLOAD_THREADS)
 
 
 def _read_threads_from_env() -> int:
