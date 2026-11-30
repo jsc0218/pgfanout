@@ -242,9 +242,6 @@ and out of `ps` output.
 | `PGFANOUT_S3_UPLOAD_THREADS`     | Background upload threads per part file, default 2 (below)      |
 | `PGFANOUT_S3_READ_THREADS`       | S3 connections per part file on restore, default 2 (below)      |
 
-Credentials are also read from `~/.aws/credentials` if not set
-explicitly — boto3's default chain applies.
-
 The multipart upload parts are 16 MiB (5 MiB is the S3 minimum). Parts are
 uploaded on background threads, so reading the next part from `psql` overlaps
 with sending the previous one; without that, each part blocks the reader and
@@ -262,29 +259,12 @@ A restore reads each S3 part as one GET stream, about 100 MB/s, which is slower 
 Postgres loads it when there are few parts. `PGFANOUT_S3_READ_THREADS` sets how many
 connections (ranged GETs of 16 MiB) read each part file: default 2, no upper limit, 0 or
 1 for one plain stream. The best value depends on the hardware; on a c6id.8xlarge about
-8 connections in all worked best (4 for 1-2 parts, 2 for 4 parts, 1 for 8 or more, where
-Postgres and the single Python process are the limit). Memory per part is 16 MiB x
-(connections + 1). Local files are read as before. Every range must match the first
-one's ETag and the object size, and a short read is an error.
+8 connections in all worked best (4 for 1-2 parts, 2 for 4 parts, 1 for 8 or more).
+Memory per part is 16 MiB x (connections + 1). Local files are read as before.
 
-Every uploaded part carries a CRC32, which pgfanout computes itself (with
-`zlib`, in C) and sends as a plain header; a store that verifies it rejects a
-part whose bytes do not match. boto3's own default does the same job by sending each part through a
-Python-level `aws-chunked` wrapper with a trailing checksum, which is much
-slower for 16 MiB parts. Checked against AWS S3, MinIO, Ceph RGW (Quincy and
-Squid) and moto; MinIO verifies the checksum, Ceph accepts it without checking.
-
-Over HTTPS requests are sent with `UNSIGNED-PAYLOAD` instead of a SHA-256 of the
-body: the part already carries that CRC32, TLS protects it in transit, and hashing
-every part as well was about a third of the client's CPU. The setting is
-client-wide, so it covers every request; apart from the parts, the only bodies are
-the small XML of `CompleteMultipartUpload` and `DeleteObjects`. Over plain HTTP
-the payload stays signed. Checked against AWS S3, versitygw, SeaweedFS and moto;
-a store that rejects `UNSIGNED-PAYLOAD` would fail the upload with its own error.
-The endpoint is read from `AWS_ENDPOINT_URL_S3`, `AWS_S3_ENDPOINT_URL` or
-`AWS_ENDPOINT_URL`, so an `endpoint_url` set only in `~/.aws/config` is not seen
-(an HTTP endpoint configured there would lose the payload signature, not the CRC32
-check).
+Every uploaded part carries a CRC32 that a verifying store checks, and over HTTPS
+requests are sent with an unsigned payload. Both are explained, with the stores they
+were checked against, in `src/pgfanout/storage.py`.
 
 ## 📝 Config file
 
