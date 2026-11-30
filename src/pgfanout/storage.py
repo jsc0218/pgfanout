@@ -136,7 +136,7 @@ S3_UPLOAD_THREADS_ENV = "PGFANOUT_S3_UPLOAD_THREADS"
 
 # Connections per part file on restore: one GET stream is only about 100 MB/s, less than
 # a Postgres COPY takes. 0 or 1 reads one plain stream. No upper limit; the useful value
-# depends on the hardware and on how many parts load together (see the README).
+# depends on the hardware and on how many parts load together (see bench/README.md).
 S3_DEFAULT_READ_THREADS = 2
 S3_READ_THREADS_ENV = "PGFANOUT_S3_READ_THREADS"
 S3_READ_CHUNK_SIZE = 16 << 20
@@ -215,8 +215,11 @@ def _read_threads_from_env() -> int:
 def _crc32_b64(data) -> str:
     """CRC32 of *data* in the form S3 expects (big-endian, base64).
 
-    Computed here, and sent as a plain header, because boto3's default does the
-    same job through a Python-level ``aws-chunked`` wrapper that is much slower.
+    Computed here (``zlib``, in C), and sent as a plain header, because boto3's default
+    does the same job through a Python-level ``aws-chunked`` wrapper with a trailing
+    checksum, which is much slower for 16 MiB parts. A store that verifies it rejects a
+    part whose bytes do not match. Checked against AWS S3, MinIO, Ceph RGW (Quincy and
+    Squid) and moto; MinIO verifies the checksum, Ceph accepts it without checking.
     """
     return base64.b64encode(struct.pack(">I", zlib.crc32(data))).decode("ascii")
 
@@ -321,6 +324,12 @@ def _payload_signing_off(endpoint_url: str | None) -> bool:
     from parts, the only bodies are the small XML of CompleteMultipartUpload and
     DeleteObjects. Over plain HTTP the payload stays signed: nothing but the
     signature binds the body there. No endpoint means AWS, which is HTTPS.
+
+    Checked against AWS S3, versitygw, SeaweedFS and moto; a store that rejects
+    ``UNSIGNED-PAYLOAD`` would fail the upload with its own error. The endpoint is
+    read from ``AWS_ENDPOINT_URL_S3``, ``AWS_S3_ENDPOINT_URL`` or ``AWS_ENDPOINT_URL``,
+    so an ``endpoint_url`` set only in ``~/.aws/config`` is not seen (an HTTP endpoint
+    configured there would lose the payload signature, not the CRC32 check).
     """
     return endpoint_url is None or urlparse(endpoint_url).scheme == "https"
 

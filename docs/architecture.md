@@ -57,7 +57,7 @@ about a third of the client CPU of an upload.
 On restore each S3 part is read by `_S3ParallelReader`: ranged GETs of 16 MiB over
 `PGFANOUT_S3_READ_THREADS` connections, handed to `psql` in order, because one GET stream
 is slower than a Postgres COPY. Every range must match the first one's ETag and the
-object size. Local files are read as before. See the README for choosing the value.
+object size. Local files are read as before. See `bench/README.md` for choosing the value.
 
 ## Common to both paths
 
