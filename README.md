@@ -68,9 +68,10 @@ pgfanout-dump                     pgfanout-restore
 ```
 
 A Python control plane (snapshot export, catalog discovery, cancellation) drives
-`psql` subprocesses that move the table data with binary `COPY`, and the same pipeline
-writes to local disk or S3 (for S3 Python relays each chunk to the multipart upload). See [docs/architecture.md](docs/architecture.md) for the
-control and data planes, the storage abstraction and the two data paths.
+`psql` subprocesses that move the table data with binary `COPY`, and the same
+pipeline writes to local disk or S3 (for S3 Python relays each chunk to the
+multipart upload). See [docs/architecture.md](docs/architecture.md) for the control
+and data planes, the storage abstraction and the two data paths.
 
 ## 📦 Install
 
