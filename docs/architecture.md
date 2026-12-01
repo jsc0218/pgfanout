@@ -1,4 +1,4 @@
-# Architecture: how data gets from Postgres to storage
+# Architecture
 
 The [README](../README.md#-architecture-at-a-glance) shows the dump and restore
 steps. This page explains how the pieces fit together, then covers the data plane
