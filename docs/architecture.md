@@ -60,20 +60,22 @@ call based on the destination type.
 ```
  Path 1: a local file (no Python in the data path)
 
-   psql ══════════════ stdout is the file's fd ══════════════> file
+   dump:     psql ══════ stdout is the file's fd ══════> file
+   restore:  file ══════ it is psql's stdin ═══════════> psql
    Python ┄┄┄ polls the file size once a second (progress only) ┄┄┄> file
 
  Path 2: S3, dump (Python relays each chunk)
 
    psql ══pipe══> Python relay ══> part buffer ══> upload threads ══> S3
                   read a chunk,    16 MiB parts     N parts in flight
-                  write a chunk                     (UPLOAD_THREADS)
+                  write a chunk                     (PGFANOUT_S3_UPLOAD_THREADS)
 
- Path 2: S3, restore
+ Path 2: S3, restore (Python relays each chunk)
 
-   S3 ══> ranged GETs ══> in-order reader ══> pipe ══> psql
-          N in flight     hands bytes out
-          (READ_THREADS)  in order
+   S3 ══> ranged GETs ══> in-order reader ══> Python relay ══> pipe ══> psql
+          N in flight     hands bytes out     read a chunk,
+                          in order            write a chunk
+   N = PGFANOUT_S3_READ_THREADS (0 or 1: one plain stream, no parallel reads)
 ```
 
 ## Path 1: OS-direct fast path
