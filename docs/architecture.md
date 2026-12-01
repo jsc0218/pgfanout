@@ -1,9 +1,34 @@
-# Architecture: how data gets from Postgres to storage
+# Architecture
 
-The [README](../README.md#-architecture-at-a-glance) shows the overall flow
-and the split between the control plane (Python, `psycopg`) and the data
-plane (`psql`, `pg_dump`, `pg_restore`). This page covers the data plane in
-more detail.
+The [README](../README.md#-architecture-at-a-glance) shows the dump and restore
+steps. This page explains how the pieces fit together, then covers the data plane
+in more detail.
+
+## Control plane and data plane
+
+The split is deliberate: the GIL would otherwise serialise per-chunk COPY parsing
+across parallel workers.
+
+| Plane   | Carrier            | What runs there                                                    |
+|---------|--------------------|--------------------------------------------------------------------|
+| Control | `psycopg` in Python | snapshot export/hold, catalog queries (schemas, tables, matviews), `pg_relation_size` for page-range planning, `cancel_safe()` on SIGINT |
+| Data    | `psql` subprocess   | COPY TO STDOUT / COPY FROM STDIN for every data part; `pg_dump` / `pg_restore` for DDL and index rebuilds |
+
+## Storage abstraction
+
+Storage is abstracted behind a single `Blob` interface (`src/pgfanout/storage.py`)
+with two backends:
+
+| Backend     | URI form                   | Notes                                    |
+|-------------|----------------------------|------------------------------------------|
+| `LocalBlob` | `/absolute/path` or `./rel` | Plain files, parent dirs created on open |
+| `S3Blob`    | `s3://bucket/key`          | Streaming multipart upload / range read  |
+
+The restore side uses `storage.localize(blob)` for tools that demand a real on-disk
+path (`psql -f`, `pg_restore`): local blobs are zero-copy, S3 blobs are streamed to a
+`tempfile.NamedTemporaryFile` that is cleaned up even on exceptions.
+
+## The data path
 
 For local files, Python never touches the payload bytes in the COPY path.
 For S3 it relays them chunk by chunk, because the multipart upload needs the

@@ -22,21 +22,10 @@ for logical backups of a PostgreSQL database.
   workers (`ctid` scans), all under one consistent snapshot.
 * ☁️ **Straight to S3 or local disk.** Table data is streamed, never staged:
   no local copy of the dump and no server-side file privileges.
-* 🔁 **Parallel index rebuild** on restore (`--index-jobs`), with the load
-  phases laid out explicitly: data, indexes, FKs, sequences, matviews.
 * 🐍 **Python on the control plane.** Snapshot export, catalog discovery,
-  cancellation and retries are Python; the bytes flow through native tools.
+  cancellation and retries are Python; `psql` moves the table data (for local
+  files without Python in the path).
 * 🔌 **Any PostgreSQL 14+ you can reach over libpq.** Nothing vendor-specific.
-* 📊 **Benchmarked in CI.** Every PR is compared against `main` on the same
-  runner (see [`bench/`](bench/README.md)).
-
-Data bytes flow from Postgres through a `psql` subprocess and a pipe
-into the storage sink (local file or S3 multipart upload), chunk by
-chunk, so a 1 TB table does not need 1 TB of local disk. Python runs the
-*control* plane (snapshot export, catalog discovery, SIGINT cancellation
-via `psycopg`). For local files it stays off the data path entirely; for
-S3 it relays each chunk so it can be sent as a multipart upload. See
-[Architecture at a glance](#-architecture-at-a-glance).
 
 ## 📚 Contents
 
@@ -61,12 +50,6 @@ too slow or does not fit your operational constraints:
 * **Stateless compute**, where you cannot afford to materialize the
   dump on local disk before uploading.  This tool can stream every
   byte directly to S3.
-* **Multi-tenant / multi-schema restores**, where you want the restore
-  phases (data → indexes → FKs → sequences → matviews) laid out
-  explicitly.
-* **Slow indexes**, where you want to restore data first at full
-  bandwidth and then rebuild indexes in parallel at the end
-  (`--index-jobs`).
 
 ## 🧩 Architecture at a glance
 
@@ -84,37 +67,11 @@ pgfanout-dump                     pgfanout-restore
                                     7. ANALYZE; matviews (create/refresh)
 ```
 
-### Control plane vs data plane
-
-The split is deliberate: the GIL would otherwise serialise per-chunk
-COPY parsing across parallel workers.
-
-| Plane   | Carrier            | What runs there                                                    |
-|---------|--------------------|--------------------------------------------------------------------|
-| Control | `psycopg` in Python | snapshot export/hold, catalog queries (schemas, tables, matviews), `pg_relation_size` for page-range planning, `cancel_safe()` on SIGINT |
-| Data    | `psql` subprocess   | COPY TO STDOUT / COPY FROM STDIN for every data part; `pg_dump` / `pg_restore` for DDL and index rebuilds |
-
-For local files, Python never touches the payload bytes in the COPY
-path: `psql` writes (or reads) the file directly. For S3 it relays them chunk
-by chunk so they can be sent as a multipart upload. The two paths, and what
-the two helpers `stream_subprocess_to_sink` / `stream_source_to_subprocess`
-do for cancellation and error handling, are described in
-[docs/architecture.md](docs/architecture.md).
-
-### Storage abstraction
-
-Storage is abstracted behind a single `Blob` interface
-(`src/pgfanout/storage.py`) with two backends:
-
-| Backend     | URI form                   | Notes                                    |
-|-------------|----------------------------|------------------------------------------|
-| `LocalBlob` | `/absolute/path` or `./rel` | Plain files, parent dirs created on open |
-| `S3Blob`    | `s3://bucket/key`          | Streaming multipart upload / range read  |
-
-The restore side uses `storage.localize(blob)` for tools that demand a
-real on-disk path (`psql -f`, `pg_restore`): local blobs are zero-copy,
-S3 blobs are streamed to a `tempfile.NamedTemporaryFile` that is
-cleaned up even on exceptions.
+A Python control plane (snapshot export, catalog discovery, cancellation) drives
+`psql` subprocesses that move the table data with binary `COPY`, and the same
+pipeline writes to local disk or S3 (for S3 Python relays each chunk to the
+multipart upload). See [docs/architecture.md](docs/architecture.md) for the control
+and data planes, the storage abstraction and the two data paths.
 
 ## 📦 Install
 
