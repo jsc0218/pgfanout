@@ -9,6 +9,24 @@ in more detail.
 The split is deliberate: the GIL would otherwise serialise per-chunk COPY parsing
 across parallel workers.
 
+```
+              CONTROL PLANE  (Python, psycopg)
+   ┌─────────────────────────────────────────────────┐
+   │ hold the snapshot · catalog queries · plan ctid │
+   │ ranges · spawn the psql workers · cancel        │
+   └───────┬─────────────────────────────────┬───────┘
+           ┆ snapshot,                       ┆ spawn,
+           ┆ catalog                         ┆ cancel
+           ▼                                 ▼
+   ┌──────────────┐  binary COPY  ┌──────────────┐        ┌──────────────┐
+   │  PostgreSQL  │ ════════════> │   psql × N   │ ═════> │  local / S3  │
+   └──────────────┘               └──────────────┘        └──────────────┘
+                              DATA PLANE
+
+   ┄┄┄>  control: commands and metadata, a few bytes
+   ═══>  data: the table's bytes (dump direction; a restore runs it backwards)
+```
+
 | Plane   | Carrier            | What runs there                                                    |
 |---------|--------------------|--------------------------------------------------------------------|
 | Control | `psycopg` in Python | snapshot export/hold, catalog queries (schemas, tables, matviews), `pg_relation_size` for page-range planning, `cancel_safe()` on SIGINT |
@@ -38,6 +56,25 @@ bytes in Python.
 `pgfanout.common.stream_source_to_subprocess` (restore) connect the `psql`
 subprocess to the `Blob` via one of two paths, picked automatically per
 call based on the destination type.
+
+```
+ Path 1: a local file (no Python in the data path)
+
+   psql ══════════════ stdout is the file's fd ══════════════> file
+   Python ┄┄┄ polls the file size once a second (progress only) ┄┄┄> file
+
+ Path 2: S3, dump (Python relays each chunk)
+
+   psql ══pipe══> Python relay ══> part buffer ══> upload threads ══> S3
+                  read a chunk,    16 MiB parts     N parts in flight
+                  write a chunk                     (UPLOAD_THREADS)
+
+ Path 2: S3, restore
+
+   S3 ══> ranged GETs ══> in-order reader ══> pipe ══> psql
+          N in flight     hands bytes out
+          (READ_THREADS)  in order
+```
 
 ## Path 1: OS-direct fast path
 
