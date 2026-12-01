@@ -3,7 +3,7 @@
 # The client major version must be at least the server's, because pg_dump refuses
 # a newer server. Pick it at build time:
 #   docker build --build-arg PG_MAJOR=16 -t pgfanout:pg16 .
-ARG PG_MAJOR=17
+ARG PG_MAJOR=18
 FROM postgres:${PG_MAJOR}-bookworm
 
 RUN apt-get update \
