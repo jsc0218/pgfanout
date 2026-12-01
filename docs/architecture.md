@@ -9,6 +9,24 @@ in more detail.
 The split is deliberate: the GIL would otherwise serialise per-chunk COPY parsing
 across parallel workers.
 
+```
+              CONTROL PLANE  (Python, psycopg)
+   ┌─────────────────────────────────────────────────┐
+   │ hold the snapshot · catalog queries · plan ctid │
+   │ ranges · spawn the psql workers · cancel        │
+   └───────┬─────────────────────────────────┬───────┘
+           ┆ snapshot,                       ┆ spawn,
+           ┆ catalog                         ┆ cancel
+           ▼                                 ▼
+   ┌──────────────┐  binary COPY  ┌──────────────┐        ┌──────────────┐
+   │  PostgreSQL  │ ════════════> │   psql × N   │ ═════> │  local / S3  │
+   └──────────────┘               └──────────────┘        └──────────────┘
+                              DATA PLANE
+
+   ┄┄┄>  control: commands and metadata, a few bytes
+   ═══>  data: the table's bytes (dump direction; a restore runs it backwards)
+```
+
 | Plane   | Carrier            | What runs there                                                    |
 |---------|--------------------|--------------------------------------------------------------------|
 | Control | `psycopg` in Python | snapshot export/hold, catalog queries (schemas, tables, matviews), `pg_relation_size` for page-range planning, `cancel_safe()` on SIGINT |
@@ -39,6 +57,27 @@ bytes in Python.
 subprocess to the `Blob` via one of two paths, picked automatically per
 call based on the destination type.
 
+```
+ Path 1: a local file (no Python in the data path)
+
+   dump:     psql ══════ stdout is the file's fd ══════> file
+   restore:  file ══════ it is psql's stdin ═══════════> psql
+   Python ┄┄┄ polls the file size once a second (progress only) ┄┄┄> file
+
+ Path 2: S3, dump (Python relays each chunk)
+
+   psql ══pipe══> Python relay ══> part buffer ══> upload threads ══> S3
+                  read a chunk,    16 MiB parts     N parts in flight
+                  write a chunk                     (PGFANOUT_S3_UPLOAD_THREADS)
+
+ Path 2: S3, restore (Python relays each chunk)
+
+   S3 ══> ranged GETs ══> in-order reader ══> Python relay ══> pipe ══> psql
+          N in flight     hands bytes out     read a chunk,
+                          in order            write a chunk
+   N = PGFANOUT_S3_READ_THREADS (0 or 1: one plain stream, no parallel reads)
+```
+
 ## Path 1: OS-direct fast path
 
 Used when the `Blob` exposes a real OS file descriptor, which is every
@@ -56,10 +95,11 @@ consumes.
 ## Path 2: Python read/write fallback
 
 Used when the `Blob` is a Python class (`_S3MultipartWriter`,
-`_S3StreamReader`). The bytes have to pass through Python so the multipart
-upload buffers can chunk them. A `while True: chunk = read(); write(chunk)`
-loop pumps the data, with per-chunk `bytes_callback` updates. This is also
-the path used by tests that hand in `io.BytesIO`.
+`_S3StreamReader`, `_S3ParallelReader`). The bytes have to pass through
+Python so the multipart upload buffers can chunk them. A
+`while True: chunk = read(); write(chunk)` loop pumps the data, with
+per-chunk `bytes_callback` updates. This is also the path used by tests that
+hand in `io.BytesIO`.
 
 For S3 the writer also overlaps reading and uploading: full parts are sent on
 background threads (`PGFANOUT_S3_UPLOAD_THREADS`, see the README), so the
