@@ -22,13 +22,9 @@ for logical backups of a PostgreSQL database.
   workers (`ctid` scans), all under one consistent snapshot.
 * ☁️ **Straight to S3 or local disk.** Table data is streamed, never staged:
   no local copy of the dump and no server-side file privileges.
-* 🔁 **Parallel index rebuild** on restore (`--index-jobs`), with the load
-  phases laid out explicitly: data, indexes, FKs, sequences, matviews.
 * 🐍 **Python on the control plane.** Snapshot export, catalog discovery,
   cancellation and retries are Python; the bytes flow through native tools.
 * 🔌 **Any PostgreSQL 14+ you can reach over libpq.** Nothing vendor-specific.
-* 📊 **Benchmarked in CI.** Every PR is compared against `main` on the same
-  runner (see [`bench/`](bench/README.md)).
 
 Data bytes flow from Postgres through a `psql` subprocess and a pipe
 into the storage sink (local file or S3 multipart upload), chunk by
@@ -61,12 +57,6 @@ too slow or does not fit your operational constraints:
 * **Stateless compute**, where you cannot afford to materialize the
   dump on local disk before uploading.  This tool can stream every
   byte directly to S3.
-* **Multi-tenant / multi-schema restores**, where you want the restore
-  phases (data → indexes → FKs → sequences → matviews) laid out
-  explicitly.
-* **Slow indexes**, where you want to restore data first at full
-  bandwidth and then rebuild indexes in parallel at the end
-  (`--index-jobs`).
 
 ## 🧩 Architecture at a glance
 
