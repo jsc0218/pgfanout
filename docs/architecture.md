@@ -95,7 +95,7 @@ consumes.
 ## Path 2: Python read/write fallback
 
 Used when the `Blob` is a Python class (`_S3MultipartWriter`,
-`_S3StreamReader`). The bytes have to pass through Python so the multipart
+`_S3StreamReader`, `_S3ParallelReader`). The bytes have to pass through Python so the multipart
 upload buffers can chunk them. A `while True: chunk = read(); write(chunk)`
 loop pumps the data, with per-chunk `bytes_callback` updates. This is also
 the path used by tests that hand in `io.BytesIO`.
