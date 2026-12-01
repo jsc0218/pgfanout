@@ -23,7 +23,8 @@ for logical backups of a PostgreSQL database.
 * ☁️ **Straight to S3 or local disk.** Table data is streamed, never staged:
   no local copy of the dump and no server-side file privileges.
 * 🐍 **Python on the control plane.** Snapshot export, catalog discovery,
-  cancellation and retries are Python; the bytes flow through native tools.
+  cancellation and retries are Python; `psql` moves the table data (for local
+  files without Python in the path).
 * 🔌 **Any PostgreSQL 14+ you can reach over libpq.** Nothing vendor-specific.
 
 ## 📚 Contents
@@ -68,7 +69,7 @@ pgfanout-dump                     pgfanout-restore
 
 A Python control plane (snapshot export, catalog discovery, cancellation) drives
 `psql` subprocesses that move the table data with binary `COPY`, and the same pipeline
-writes to local disk or S3. See [docs/architecture.md](docs/architecture.md) for the
+writes to local disk or S3 (for S3 Python relays each chunk to the multipart upload). See [docs/architecture.md](docs/architecture.md) for the
 control and data planes, the storage abstraction and the two data paths.
 
 ## 📦 Install
