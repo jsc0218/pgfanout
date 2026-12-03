@@ -4,6 +4,28 @@ The [README](../README.md#-architecture-at-a-glance) shows the dump and restore
 steps. This page explains how the pieces fit together, then covers the data plane
 in more detail.
 
+## Terms used on this page
+
+**GIL (Global Interpreter Lock).** CPython lets only one thread run Python
+bytecode at a time, so threads doing Python work (parsing rows, hashing, copying
+buffers) take turns instead of running in parallel. Threads that are blocked in
+I/O or in C code that releases the lock (sockets, `zlib`, `read()`/`write()`) do
+not hold it. A separate process has its own GIL. This is why the table data is
+moved by `psql` processes, and why dump speed on S3 is bounded by one Python
+process.
+
+**Multipart upload.** S3 objects larger than 5 GiB cannot be written with one
+PUT, and a stream of unknown length cannot be PUT at all. A multipart upload
+starts an upload, sends the data as numbered parts (each at least 5 MiB, except
+the last), then completes the upload with the list of part numbers and ETags. S3
+assembles the object only at that step, so a failed upload leaves no object, just
+parts to clean up (an abort call removes them). Parts can be sent concurrently.
+
+**Ranged GET.** A GET with a `Range: bytes=a-b` header returns only that slice of
+an object. One GET stream tops out around 100 MB/s, but several ranged GETs on
+different connections run side by side, and each slice is independent, so they
+can be fetched out of order and reassembled in order.
+
 ## Control plane and data plane
 
 The split is deliberate: the GIL would otherwise serialise per-chunk COPY parsing
