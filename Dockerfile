@@ -1,7 +1,7 @@
 # pgfanout with the PostgreSQL client tools it needs (psql, pg_dump, pg_restore).
 #
-# The client major version must be at least the server's, because pg_dump refuses
-# a newer server. Pick it at build time:
+# Use the server's major version for the client: pg_dump refuses a newer server, and
+# a newer client's output may not restore on an older one. Pick it at build time:
 #   docker build --build-arg PG_MAJOR=16 -t pgfanout:pg16 .
 ARG PG_MAJOR=18
 FROM postgres:${PG_MAJOR}-bookworm
