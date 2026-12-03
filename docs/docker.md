@@ -7,7 +7,7 @@ does not have to install anything.
 ## Build
 
 ```bash
-docker build -t pgfanout:pg18 .                          # PostgreSQL 18 client (default)
+docker build -t pgfanout:pg18 .                          # default: PostgreSQL 18
 docker build --build-arg PG_MAJOR=16 -t pgfanout:pg16 .  # another major version
 ```
 
@@ -33,8 +33,8 @@ docker run --rm \
 
 Restore the same way with `pgfanout-restore --input-dir s3://my-bucket/dumps/mydb`
 and the same connection options, but give `--database` a fresh, empty database
-(for example `mydb_restored`): a restore drops the tables it finds, so pointing it at
-the source database would destroy its data.
+(for example `mydb_restored`): a restore drops any existing table with the same name
+as one in the dump, so pointing it at the source database would destroy its data.
 
 For a local dump, mount a directory and point `--output-dir` at it
 (`-v "$PWD/dump:/out"`, `--output-dir /out`).
