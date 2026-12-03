@@ -1,9 +1,8 @@
 # Running pgfanout in Docker
 
-pgfanout needs `psql`, `pg_dump` and `pg_restore` on the machine, and the client
-should match the server's major version. The `Dockerfile` in the repository root
-builds an image with them, so a scheduled job or a CI step does not
-have to install anything.
+pgfanout needs `psql`, `pg_dump` and `pg_restore` on the machine. The `Dockerfile`
+in the repository root builds an image with them, so a scheduled job or a CI step
+does not have to install anything.
 
 ## Build
 
@@ -15,8 +14,7 @@ docker build --build-arg PG_MAJOR=16 -t pgfanout:pg16 .  # another major version
 Use a client major version equal to your server's. A newer client can dump an
 older server, but its output may use settings an older server rejects (for example
 `transaction_timeout`, new in 17), so restoring to an older server can fail. Build
-one image per major version you run. CI builds the image for PostgreSQL 14 and 19
-and checks the tools run.
+one image per major version you run.
 
 ## Run
 
@@ -32,6 +30,9 @@ docker run --rm \
         --password "$PGPASSWORD" --database mydb --num-parts 8 \
         --output-dir s3://my-bucket/dumps/mydb'
 ```
+
+Restore the same way with `pgfanout-restore --input-dir s3://my-bucket/dumps/mydb`
+(plus the same connection options, and `exec`).
 
 For a local dump, mount a directory and point `--output-dir` at it
 (`-v "$PWD/dump:/out"`, `--output-dir /out`).
