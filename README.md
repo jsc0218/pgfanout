@@ -89,8 +89,8 @@ Requirements:
   `PATH`, with the same major version as the server, because `pg_dump`
   refuses to talk to a newer server.
 
-Or build the Docker image, which has the client tools included: see
-[docs/docker.md](docs/docker.md).
+Or use the Docker image, which has the client tools included (pull it or build it):
+see [docs/docker.md](docs/docker.md).
 
 ## 🚀 Quick start
 
