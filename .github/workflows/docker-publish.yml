@@ -1,25 +1,18 @@
 name: Docker image
 
-# Publishes ghcr.io/jsc0218/pgfanout, one image per PostgreSQL client major version:
-# versioned tags and latest for a release, edge tags for a change to main. Uses the
-# built-in GITHUB_TOKEN, no secrets.
+# Publishes ghcr.io/jsc0218/pgfanout when a release is published, one image per
+# PostgreSQL client major version. Uses the built-in GITHUB_TOKEN, no secrets.
+# Changes to main are published as edge images by docker-edge.yml.
 on:
   release:
     types: [published]
-  push:
-    branches: [main]
-    paths:
-      - Dockerfile
-      - pyproject.toml
-      - src/**
-      - .github/workflows/docker-publish.yml
 
-# A newer push to main replaces a build still running, so :edge cannot end up older.
-# Releases queue behind each other, so an older release cannot finish last and take
-# the latest tags back.
+# Releases queue behind each other (queue: max keeps every waiting run, the default
+# keeps one), so none is dropped and an older release cannot finish last and take the
+# latest tags back.
 concurrency:
-  group: docker-${{ github.event_name == 'release' && 'release' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: docker-release
+  queue: max
 
 jobs:
   publish:
@@ -27,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # A pre-release must not take over latest and the pg<N> tags.
-    if: github.event_name != 'release' || !github.event.release.prerelease
+    if: ${{ !github.event.release.prerelease }}
     permissions:
       contents: read
       packages: write
@@ -41,7 +34,6 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Check that the tag matches the package version
-        if: github.event_name == 'release'
         run: |
           version=$(python3 -c "import re; print(re.search(r'__version__ = \"(.+?)\"', open('src/pgfanout/__init__.py').read()).group(1))")
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
@@ -56,26 +48,18 @@ jobs:
         run: |
           image=ghcr.io/jsc0218/pgfanout
           pg=${{ matrix.pg }}
-          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            version="${GITHUB_REF_NAME#v}"
-            tags="${image}:${version}-pg${pg}"
-            if [ "${pg}" = "18" ]; then  # the Dockerfile default
-              tags="${tags},${image}:${version}"
-            fi
-            # pg<N> and latest only move to the newest release, not to a rebuild of
-            # an older one.
-            newest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
-            if [ "${newest}" = "${GITHUB_REF_NAME}" ]; then
-              tags="${tags},${image}:pg${pg}"
-              if [ "${pg}" = "18" ]; then
-                tags="${tags},${image}:latest"
-              fi
-            fi
-          else
-            # A moving tag only, so builds of main do not pile up in the registry.
-            tags="${image}:edge-pg${pg}"
+          version="${GITHUB_REF_NAME#v}"
+          tags="${image}:${version}-pg${pg}"
+          if [ "${pg}" = "18" ]; then  # the Dockerfile default
+            tags="${tags},${image}:${version}"
+          fi
+          # pg<N> and latest only move to the newest release, not to a rebuild of
+          # an older one.
+          newest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          if [ "${newest}" = "${GITHUB_REF_NAME}" ]; then
+            tags="${tags},${image}:pg${pg}"
             if [ "${pg}" = "18" ]; then
-              tags="${tags},${image}:edge"
+              tags="${tags},${image}:latest"
             fi
           fi
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
