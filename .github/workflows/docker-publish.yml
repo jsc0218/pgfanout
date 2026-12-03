@@ -15,8 +15,10 @@ on:
       - .github/workflows/docker-publish.yml
 
 # A newer push to main replaces a build still running, so :edge cannot end up older.
+# Releases queue behind each other, so an older release cannot finish last and take
+# the latest tags back.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ github.event_name == 'release' && 'release' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
@@ -38,18 +40,36 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Check that the tag matches the package version
+        if: github.event_name == 'release'
+        run: |
+          version=$(python3 -c "import re; print(re.search(r'__version__ = \"(.+?)\"', open('src/pgfanout/__init__.py').read()).group(1))")
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package version v${version}" >&2
+            exit 1
+          fi
+
       - name: Work out the tags
         id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           image=ghcr.io/jsc0218/pgfanout
           pg=${{ matrix.pg }}
           if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
             version="${GITHUB_REF_NAME#v}"
-            tags="${image}:pg${pg},${image}:${version}-pg${pg}"
-            # The default image (PostgreSQL 18, as in the Dockerfile) also gets the
-            # plain version and latest.
-            if [ "${pg}" = "18" ]; then
-              tags="${tags},${image}:${version},${image}:latest"
+            tags="${image}:${version}-pg${pg}"
+            if [ "${pg}" = "18" ]; then  # the Dockerfile default
+              tags="${tags},${image}:${version}"
+            fi
+            # pg<N> and latest only move to the newest release, not to a rebuild of
+            # an older one.
+            newest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+            if [ "${newest}" = "${GITHUB_REF_NAME}" ]; then
+              tags="${tags},${image}:pg${pg}"
+              if [ "${pg}" = "18" ]; then
+                tags="${tags},${image}:latest"
+              fi
             fi
           else
             # A moving tag only, so builds of main do not pile up in the registry.
