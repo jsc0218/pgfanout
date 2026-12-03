@@ -24,6 +24,8 @@ jobs:
     name: publish (PostgreSQL ${{ matrix.pg }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # A pre-release must not take over latest and the pg<N> tags.
+    if: github.event_name != 'release' || !github.event.release.prerelease
     permissions:
       contents: read
       packages: write
