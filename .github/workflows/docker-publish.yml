@@ -75,5 +75,8 @@ jobs:
           context: .
           push: true
           build-args: PG_MAJOR=${{ matrix.pg }}
+          # A plain image: the edge cleanup removes untagged package versions, and an
+          # index's attestation manifests would look untagged to it.
+          provenance: false
           tags: ${{ steps.tags.outputs.tags }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}

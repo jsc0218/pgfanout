@@ -1,15 +1,18 @@
 name: Docker edge image
 
 # Publishes the edge images (ghcr.io/jsc0218/pgfanout:edge-pg<N>, and :edge for the
-# default PostgreSQL 18) when the code or the Dockerfile changes on main. They are
-# moving tags, so builds do not pile up in the registry. Releases are published by
-# docker-publish.yml.
+# default PostgreSQL 18) when the code or the image inputs change on main. They are
+# moving tags, so only the newest build of each stays tagged; the cleanup job removes
+# the untagged older ones. Releases are published by docker-publish.yml.
 on:
   push:
     branches: [main]
     paths:
       - Dockerfile
+      - .dockerignore
       - pyproject.toml
+      - LICENSE
+      - NOTICE
       - src/**
       - .github/workflows/docker-edge.yml
 
@@ -46,7 +49,28 @@ jobs:
           context: .
           push: true
           build-args: PG_MAJOR=${{ matrix.pg }}
+          # A plain image, not an index with attestation manifests, so the cleanup
+          # job below can tell a superseded image from one a tag still needs.
+          provenance: false
           tags: |
             ghcr.io/jsc0218/pgfanout:edge-pg${{ matrix.pg }}
             ${{ matrix.pg == '18' && 'ghcr.io/jsc0218/pgfanout:edge' || '' }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+  cleanup:
+    name: remove superseded edge images
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      # Moving a tag leaves the image it pointed to untagged. Release images keep
+      # their version tags, so only superseded edge builds are untagged. The newest
+      # few are kept, in case something is still pulling one by digest.
+      - uses: actions/delete-package-versions@v5
+        with:
+          package-name: pgfanout
+          package-type: container
+          delete-only-untagged-versions: 'true'
+          min-versions-to-keep: 12
