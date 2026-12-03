@@ -32,14 +32,19 @@ docker run --rm \
 ```
 
 Restore the same way with `pgfanout-restore --input-dir s3://my-bucket/dumps/mydb`
-(plus the same connection options, and `exec`).
+and the same connection options, but give `--database` a fresh, empty database
+(for example `mydb_restored`): a restore drops the tables it finds, so pointing it at
+the source database would destroy its data.
 
 For a local dump, mount a directory and point `--output-dir` at it
 (`-v "$PWD/dump:/out"`, `--output-dir /out`).
 
 `exec` makes pgfanout the container's main process, so `docker stop` reaches its
-shutdown handlers, which cancel the snapshot connections and abort any multipart
-upload in progress.
+shutdown handlers, which cancel the snapshot connections and try to abort any
+multipart upload in progress. That is best effort: if the stop timeout
+(`docker stop -t`, 10 s by default) expires first or the abort fails, the parts stay
+in the bucket, so also add a lifecycle rule that aborts incomplete multipart uploads
+(see the README's S3 section).
 
 Memory per part file is 16 MiB x (upload threads + 1), so give the container a limit
 that covers `--num-parts` times that, plus some headroom.
