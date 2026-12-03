@@ -1,10 +1,23 @@
 name: Docker image
 
-# Publishes ghcr.io/jsc0218/pgfanout when a release is published, one image per
-# PostgreSQL client major version. Uses the built-in GITHUB_TOKEN, no secrets.
+# Publishes ghcr.io/jsc0218/pgfanout, one image per PostgreSQL client major version:
+# versioned tags and latest for a release, edge tags for a change to main. Uses the
+# built-in GITHUB_TOKEN, no secrets.
 on:
   release:
     types: [published]
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - pyproject.toml
+      - src/**
+      - .github/workflows/docker-publish.yml
+
+# A newer push to main replaces a build still running, so :edge cannot end up older.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   publish:
@@ -27,12 +40,21 @@ jobs:
         id: tags
         run: |
           image=ghcr.io/jsc0218/pgfanout
-          version="${GITHUB_REF_NAME#v}"
-          tags="${image}:pg${{ matrix.pg }},${image}:${version}-pg${{ matrix.pg }}"
-          # The default image (PostgreSQL 18, as in the Dockerfile) also gets the
-          # plain version and latest.
-          if [ "${{ matrix.pg }}" = "18" ]; then
-            tags="${tags},${image}:${version},${image}:latest"
+          pg=${{ matrix.pg }}
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            tags="${image}:pg${pg},${image}:${version}-pg${pg}"
+            # The default image (PostgreSQL 18, as in the Dockerfile) also gets the
+            # plain version and latest.
+            if [ "${pg}" = "18" ]; then
+              tags="${tags},${image}:${version},${image}:latest"
+            fi
+          else
+            # A moving tag only, so builds of main do not pile up in the registry.
+            tags="${image}:edge-pg${pg}"
+            if [ "${pg}" = "18" ]; then
+              tags="${tags},${image}:edge"
+            fi
           fi
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
 

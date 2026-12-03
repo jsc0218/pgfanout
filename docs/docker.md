@@ -14,7 +14,9 @@ docker pull ghcr.io/jsc0218/pgfanout:pg16            # latest release, PostgreSQ
 docker pull ghcr.io/jsc0218/pgfanout:0.0.3-pg16      # one release (version without the v)
 ```
 
-`:latest` (and the plain version, such as `:0.0.3`) is the PostgreSQL 18 image. The
+`:latest` (and the plain version, such as `:0.0.3`) is the PostgreSQL 18 image.
+Every change to the code or the `Dockerfile` on `main` also updates `:edge` (PostgreSQL
+18) and `:edge-pg<N>`, which move with `main` and are not tied to a release. The
 examples below use `pgfanout:pg18`; substitute the registry name if you pull instead
 of building.
 
