@@ -6,8 +6,10 @@ in more detail.
 
 ## Control plane and data plane
 
-The split is deliberate: the GIL would otherwise serialise per-chunk COPY parsing
-across parallel workers.
+The split is deliberate. CPython's GIL (global interpreter lock) lets only one
+thread run Python code at a time, so Python threads parsing COPY chunks would take
+turns instead of running in parallel. Separate `psql` processes have no shared
+lock, so the table data goes through them and Python only coordinates.
 
 ```
               CONTROL PLANE  (Python, psycopg)
@@ -96,7 +98,9 @@ consumes.
 
 Used when the `Blob` is a Python class (`_S3MultipartWriter`,
 `_S3StreamReader`, `_S3ParallelReader`). The bytes have to pass through
-Python so the multipart upload buffers can chunk them. A
+Python so they can be cut into parts for the S3 multipart upload (the object is
+sent as numbered parts of at least 5 MiB, possibly concurrently, and only becomes
+visible when the upload is completed with the list of parts). A
 `while True: chunk = read(); write(chunk)` loop pumps the data, with
 per-chunk `bytes_callback` updates. This is also the path used by tests that
 hand in `io.BytesIO`.
@@ -120,8 +124,10 @@ botocore would otherwise SHA-256 every part for the request signature, which was
 about a third of the client CPU of an upload.
 
 On restore each S3 part is read by `_S3ParallelReader`: ranged GETs of 16 MiB over
-`PGFANOUT_S3_READ_THREADS` connections, handed to `psql` in order, because one GET stream
-is slower than a Postgres COPY. Every range must match the first one's ETag and the
+`PGFANOUT_S3_READ_THREADS` connections, handed to `psql` in order. A ranged GET
+(`Range: bytes=a-b`) returns just that slice of the object, so slices can be
+fetched side by side and reassembled in order; one GET stream (about 100 MB/s) is
+slower than a Postgres COPY. Every range must match the first one's ETag and the
 object size. Local files are read as before. See `bench/README.md` for choosing the value.
 
 ## Common to both paths
