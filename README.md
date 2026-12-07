@@ -89,8 +89,7 @@ Requirements:
   `PATH`, with the same major version as the server, because `pg_dump`
   refuses to talk to a newer server.
 
-Or use the Docker image, which has the client tools included (pull it or build it):
-see [docs/docker.md](docs/docker.md).
+Or use the [Docker image](#docker), which has the client tools included.
 
 ## 🚀 Quick start
 
@@ -135,6 +134,29 @@ pgfanout-restore \
     --database mydb_restored --index-jobs 4 \
     --input-dir s3://my-bucket/dumps/mydb
 ```
+
+### Docker
+
+The image has `psql`, `pg_dump`, `pg_restore` and both commands installed, so nothing
+else is needed on the host. Pass the connection password and S3 settings as
+environment variables and run the command with `sh -c 'exec …'` (the shell expands
+`$PGPASSWORD`, and `exec` lets `docker stop` reach pgfanout):
+
+```bash
+docker run --rm \
+    -e AWS_REGION=us-east-1 -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+    -e PGPASSWORD \
+    ghcr.io/jsc0218/pgfanout:edge \
+    sh -c 'exec pgfanout-dump --host db.example.com --user backup_user \
+        --password "$PGPASSWORD" --database mydb --num-parts 8 \
+        --output-dir s3://my-bucket/dumps/mydb'
+```
+
+Restore with `pgfanout-restore --input-dir s3://my-bucket/dumps/mydb` into a fresh
+database (`--database mydb_restored`). For local files, mount a directory
+(`-v "$PWD/dump:/out"`, `--output-dir /out`). Use an image whose PostgreSQL major
+version matches your server's; the available tags, building it yourself and memory
+sizing are in [docs/docker.md](docs/docker.md).
 
 ## 🔧 CLI reference
 
