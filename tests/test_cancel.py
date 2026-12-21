@@ -3,11 +3,12 @@
 Covers:
   * register_conn / unregister_conn bookkeeping
   * tracked_connection context manager (happy path, exception path,
-    explicit-close semantics)
+    explicit-close semantics, thread safety)
   * cancel_workers() fires cancel_safe() on every tracked connection
     even if one raises
-  * cancel_workers() SIGTERMs tracked subprocesses (existing behavior —
-    just asserting we didn't regress)
+  * cancel_workers() SIGTERMs tracked subprocesses
+  * _terminate_if_cancelled() and run_cancellable() terminate a
+    subprocess once cancellation is set
 
 No live Postgres required — we use fakes for psycopg.Connection.
 """

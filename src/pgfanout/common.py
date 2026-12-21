@@ -2,7 +2,9 @@
 
 Provides connection management, SQL helpers, CLI argument parsing,
 structured logging, and optional TOML config file support used by
-both scripts.
+both scripts, plus the signal/cancellation registry (tracked
+subprocesses and connections) and the subprocess streaming helpers
+that move bytes between a subprocess and a blob sink or source.
 """
 
 import argparse
@@ -101,8 +103,7 @@ def setup_logging(log_format: str = "text", log_level: str = "INFO") -> None:
     """Configure the ``backup`` logger.
 
     In *text* mode WARNING+ goes to stderr, INFO/DEBUG to stdout.
-    In *json* mode all
-    levels go to stdout as JSON lines.
+    In *json* mode all levels go to stdout as JSON lines.
     """
     handler: logging.Handler
     if log_format == "json":
@@ -270,8 +271,7 @@ def check_subprocess_result(
 def _format_psql_value(val: object) -> str:
     """Format a single psycopg value to match psql ``-t -A`` output.
 
-    NULL → empty string, booleans → ``t``/``f``, everything else → ``str()``.
-    Callers rely on this output contract.
+    See :func:`psql_query` for the output contract.
     """
     if val is None:
         return ""
@@ -340,6 +340,7 @@ def discover_tables(conn: ConnInfo, schema: str) -> list[str]:
     return [line.strip() for line in raw.splitlines() if line.strip()]
 
 
+# TID range scans (tid scan with ctid ranges) arrived in 14
 MIN_PG_VERSION_TID_SCAN = 14
 
 
@@ -365,9 +366,8 @@ def require_pg_version(conn: ConnInfo, min_major: int, feature: str) -> None:
 def psql_exec(conn: ConnInfo, sql: str) -> None:
     """Execute one or more SQL statements, raising on failure.
 
-    Uses autocommit mode so statements that cannot
-    run inside a transaction block — ``CREATE DATABASE``, ``VACUUM``,
-    ``ALTER TABLE … SET UNLOGGED`` on some PG versions — still work.
+    Uses autocommit mode so statements that cannot run inside a
+    transaction block (``CREATE DATABASE``, ``VACUUM``) still work.
 
     Supports multi-statement input (``"DROP ...; CREATE ...;"``) because
     psycopg forwards the whole string to the
@@ -537,7 +537,8 @@ def install_signal_handlers() -> None:
 
     First signal: calls :func:`cancel_workers` — sets the cancel flag,
     terminates tracked subprocesses, and cancels tracked psycopg queries.
-    Second signal: restores the default handler (hard kill).
+    The handler also resets SIGINT/SIGTERM to the default action, so a
+    second signal terminates the process immediately.
     """
 
     def _handler(signum: int, _frame: object) -> None:
@@ -558,10 +559,10 @@ def run_cancellable(
     env: dict[str, str] | None = None,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Like ``subprocess.run`` but trackable for signal-based cancellation.
+    """Like ``subprocess.run`` but trackable for cancellation.
 
-    Registered processes are terminated when ``install_signal_handlers``
-    has been called and a SIGINT/SIGTERM arrives.
+    Registered processes are terminated when :func:`cancel_workers` runs
+    (from the signal handler or the snapshot watchdog).
     """
     proc = subprocess.Popen(
         cmd,
@@ -594,10 +595,8 @@ def run_cancellable(
 # ---------------------------------------------------------------------------
 
 
-# How many bytes to pull off the subprocess stdout at a time.  Small
-# enough that SIGINT cancellation feels responsive, large enough that
-# the per-chunk syscall + S3 multipart-buffer append overhead doesn't
-# dominate.
+# Bytes pulled per read in the Python fallback path; large enough that
+# per-chunk overhead does not dominate.
 _STREAM_CHUNK_SIZE = 64 * 1024
 
 
@@ -610,8 +609,8 @@ _STREAM_CHUNK_SIZE = 64 * 1024
 # redirect straight to disk.
 #
 # Why it matters: a Python read/write loop runs one iteration per
-# pipe-buffer worth of bytes (~64 KiB by default).  At 128-way / 6 GB/s
-# that's ~100 K loop iterations/s aggregate — all serialising on the
+# pipe-buffer worth of bytes (~64 KiB by default), and at high
+# parallelism and throughput those iterations all serialise on the
 # GIL for ``total += n`` + threshold check + the optional callback.
 # OS-direct redirection has *zero* per-chunk Python in our process:
 # we Popen, register, drain stderr, wait, surface errors, and that's
@@ -638,15 +637,12 @@ def _real_fd(obj) -> int | None:
     A regular-file fd can be passed straight to :class:`subprocess.Popen`
     as ``stdin=`` / ``stdout=``, letting the child write to (or read
     from) it via its own libc syscalls.  Python-implemented streams
-    (``io.BytesIO``, ``_S3MultipartWriter``, ``_S3StreamReader``) don't
-    qualify — their ``fileno()`` either doesn't exist or raises
+    (``io.BytesIO``, ``_S3MultipartWriter``, ``_S3StreamReader``,
+    ``_S3ParallelReader``) don't qualify — their ``fileno()`` either doesn't exist or raises
     :class:`io.UnsupportedOperation` (which inherits from ``OSError``
     so the ``except OSError`` branch catches it).
 
-    Returning None pushes the caller onto the Python read/write
-    fallback, which is correct for those buffered sinks: S3 multipart
-    upload has to look at every byte anyway to chunk it into parts,
-    so there's nothing OS redirection could do for it.
+    Returning None pushes the caller onto the Python read/write fallback.
     """
     fileno = getattr(obj, "fileno", None)
     if fileno is None:
@@ -800,10 +796,7 @@ def stream_subprocess_to_sink(
 
         stderr_thread = _start_stderr_drain(proc, stderr_buf)
 
-        # Live progress watcher (only when the caller actually wants
-        # updates).  Without it, bytes_callback only fires at end of
-        # stream and progress_monitor would display a flat zero for the
-        # duration of a multi-minute table.
+        # Live progress watcher (only if the caller wants updates).
         progress_stop = threading.Event()
         progress_thread: threading.Thread | None = None
         if bytes_callback is not None:
@@ -841,10 +834,7 @@ def stream_subprocess_to_sink(
             raise subprocess.CalledProcessError(proc.returncode, cmd, None, stderr_text)
         return
 
-    # Python fallback: sink is a Python-implemented stream (S3 multipart
-    # writer, in-memory buffer for tests).  Bytes have to traverse Python
-    # for chunking / multipart accounting, so we keep the read/write
-    # loop with per-chunk callbacks.
+    # Python fallback: sink is a Python-implemented stream.
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -916,9 +906,8 @@ def stream_source_to_subprocess(
 
     Mechanics:
 
-    * ``stdout`` is redirected to ``DEVNULL`` (callers don't need psql's
-      command tags; a chatty COPY would otherwise fill the pipe and
-      block);
+    * ``stdout`` is redirected to ``DEVNULL`` (it is unused, so there is
+      nothing to read from it);
     * ``stderr`` is drained on a dedicated thread, same as
       :func:`stream_subprocess_to_sink`, so ``ON_ERROR_STOP`` failure
       messages can't deadlock the pipeline;
@@ -937,9 +926,10 @@ def stream_source_to_subprocess(
     backs onto an open file) we hand the fd directly to ``Popen`` as
     ``stdin=`` so the subprocess reads from the file via its own libc
     syscalls — *zero* Python in the data path, no GIL traffic during
-    the load.  S3-backed sources (``_S3StreamReader``, ``_S3ParallelReader``) and in-memory
-    test sources fall back to a read/write loop because their bytes
-    have to pass through Python anyway.
+    the load.  S3-backed sources (``_S3StreamReader``,
+    ``_S3ParallelReader``) and in-memory test sources fall back to a
+    read/write loop because their bytes have to pass through Python
+    anyway.
 
     Raises :class:`subprocess.CalledProcessError` with captured stderr
     when the subprocess exits non-zero.  A ``BrokenPipeError`` while
@@ -1001,7 +991,7 @@ def stream_source_to_subprocess(
         return
 
     # Python fallback: source is a Python-implemented stream
-    # (_S3StreamReader, BytesIO).  Keep the read/write loop with
+    # (_S3StreamReader, _S3ParallelReader, BytesIO).  Keep the read/write loop with
     # per-chunk callbacks and BrokenPipeError handling.
     proc = subprocess.Popen(
         cmd,
@@ -1062,13 +1052,15 @@ def stream_source_to_subprocess(
 # ---------------------------------------------------------------------------
 
 PROGRESS_INTERVAL = 3  # seconds between progress reports
-PRE_DATA_FILENAME = "pre_data.sql"  # CREATE TABLE (bare structure, no indexes/constraints)
-POST_DATA_FILENAME = (
-    "post_data.dump"  # CREATE INDEX, PRIMARY KEY, UNIQUE, FK, triggers (pg_dump custom format)
-)
+# CREATE TABLE and other pre-data DDL (no indexes, PK/UNIQUE/FK)
+PRE_DATA_FILENAME = "pre_data.sql"
+# CREATE INDEX, PRIMARY KEY, UNIQUE, FK, triggers (pg_dump custom format)
+POST_DATA_FILENAME = "post_data.dump"
 SEQUENCES_FILENAME = "sequences.sql"  # setval() calls to restore sequence positions
-GLOBAL_PRE_DATA_FILENAME = "global_pre_data.dump"  # extensions, types, enums, domains, standalone functions (pg_dump custom format)
-GLOBAL_POST_DATA_FILENAME = "global_post_data.dump"  # event triggers, rules (pg_dump custom format)
+# extensions, types, enums, domains, standalone functions (pg_dump custom format)
+GLOBAL_PRE_DATA_FILENAME = "global_pre_data.dump"
+# event triggers, rules (pg_dump custom format)
+GLOBAL_POST_DATA_FILENAME = "global_post_data.dump"
 MATVIEW_MARKER_FILENAME = "matview"  # empty marker file: directory is a materialized view
 
 
@@ -1140,8 +1132,9 @@ def load_config(config_path: str | None) -> dict:
     2. ``./pgfanout.toml`` in the current working directory
     3. ``~/.config/pgfanout/pgfanout.toml``
 
-    Returns an empty dict when no config file is found or neither
-    ``tomllib`` nor ``tomli`` is importable.
+    Returns an empty dict when auto-detection finds no config file or
+    neither ``tomllib`` nor ``tomli`` is importable.  An explicit
+    ``--config`` exits with an error in those cases instead.
 
     Expected TOML layout::
 
@@ -1167,8 +1160,8 @@ def load_config(config_path: str | None) -> dict:
     if config_path:
         if tomllib is None:
             LOG.error(
-                "ERROR: --config requires Python 3.11+ (tomllib). "
-                "Install the 'tomli' backport for older versions.",
+                "ERROR: --config needs tomllib (Python 3.11+) or the tomli package; "
+                "neither is importable.",
             )
             sys.exit(1)
         if not os.path.isfile(config_path):
@@ -1244,7 +1237,7 @@ def apply_config_defaults(
     for key, val in sect_cfg.items():
         if not hasattr(args, key):
             LOG.warning(
-                "Config key [%s].%s is not a recognized argument; ignored.",
+                "WARNING: Config key [%s].%s is not a recognized argument; ignored.",
                 section,
                 key,
             )

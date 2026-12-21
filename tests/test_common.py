@@ -160,7 +160,7 @@ def test_format_row_mixes_types():
 
 
 def test_format_row_handles_nulls_and_bools():
-    """Exercises the full -t -A contract for a standalone-sequence DDL row."""
+    """Formats a standalone-sequence DDL row (ints, a bool, no NULLs) per the -t -A contract."""
     row = ("public", "seq1", "bigint", 1, 1, 9223372036854775807, 1, 1, False)
     assert _format_psql_row(row) == ("public|seq1|bigint|1|1|9223372036854775807|1|1|f")
 

@@ -145,10 +145,8 @@ S3_READ_CHUNK_SIZE = 16 << 20
 def is_s3_uri(uri: str) -> bool:
     """True if *uri* targets an S3 (or S3-compatible) endpoint.
 
-    A single helper so the scattered ``startswith("s3://")`` checks in
-    the codebase all read the same way and, if we ever need to widen
-    the accepted scheme list (``s3a://``, ``s3n://``), we change it in
-    one place.
+    The single place that decides whether a URI is S3; widen it here if other
+    schemes (``s3a://``, ``s3n://``) are ever accepted.
     """
     return uri.startswith("s3://")
 
@@ -322,8 +320,8 @@ def _payload_signing_off(endpoint_url: str | None) -> bool:
     part with SHA-256 whenever the checksum header is ours rather than its own, which
     was about a third of the client CPU of an upload. The option is client-wide, so
     over HTTPS every request on the client is sent as ``UNSIGNED-PAYLOAD``; apart
-    from parts, the only bodies are the small XML of CompleteMultipartUpload and
-    DeleteObjects. Over plain HTTP the payload stays signed: nothing but the
+    from parts, the only bodies are the small XML of CompleteMultipartUpload and the
+    empty PutObject of a zero-byte blob. Over plain HTTP the payload stays signed: nothing but the
     signature binds the body there. No endpoint means AWS, which is HTTPS.
 
     Checked against AWS S3, versitygw, SeaweedFS and moto; a store that rejects
@@ -431,8 +429,8 @@ class _S3MultipartWriter:
         if self._pool is not None:
             # Make room *before* copying the part: collect finished uploads so a
             # failure shows up early, then wait for the oldest if every slot is
-            # busy. Copying first would hold one more part than the documented
-            # bound (part_size * (threads + 1)) while blocked.
+            # busy. Copying first would exceed the RAM bound in the class docstring
+            # while blocked.
             while self._pending and self._pending[0].done():
                 self._reap_oldest()
             while len(self._pending) >= self._upload_threads:
@@ -490,9 +488,9 @@ class _S3MultipartWriter:
     def _abort_once_uploads_finish(self) -> None:
         """Failure cleanup: wait for in-flight parts, then abort the upload.
 
-        Swallows any ``Exception`` (only a ``BaseException`` such as Ctrl-C can
-        escape), so the failure being handled is the one the caller sees, and the abort always runs, and runs
-        only after no part is still on the wire.
+        The abort runs only after no part is still on the wire. Errors while
+        waiting, even Ctrl-C, are swallowed so the failure being handled is the one
+        the caller sees; only an interrupt during the abort call itself can escape.
         """
         try:
             self._stop_uploads()
@@ -553,8 +551,7 @@ class _S3MultipartWriter:
         # invariant the comment above promises.  We re-raise so the
         # signal still propagates.
         try:
-            # Flush the trailing buffer (may be smaller than part_size —
-            # S3 allows the last part to be arbitrary size).
+            # Flush the trailing buffer.
             if self._buf:
                 self._flush_part(len(self._buf))
             self._drain()  # every in-flight part, in order; raises a failed upload
@@ -734,9 +731,8 @@ class _S3ParallelReader:
 class S3Blob(Blob):
     """Backend for ``s3://bucket/key`` URIs.
 
-    Writes use a streaming multipart upload so arbitrarily large blobs
-    cost ``part_size * (upload_threads + 1)`` bytes of RAM at a time —
-    never the whole object.
+    Writes use a streaming multipart upload, so RAM stays bounded (see
+    :class:`_S3MultipartWriter`) rather than the whole object.
     Reads wrap ``GetObject``'s streaming body; :meth:`open_stream` (a restore's data
     path) reads over several connections with ranged GETs instead.
 
@@ -760,10 +756,10 @@ class S3Blob(Blob):
         self._bucket = bucket
         self._key = key
         self._part_size = part_size
-        # None means: PGFANOUT_S3_READ_THREADS, else the default; 0 or 1 reads one plain stream.
+        # None means env (PGFANOUT_S3_READ_THREADS), else default.
         self._read_threads = _read_threads_from_env() if read_threads is None else read_threads
         self._read_chunk = read_chunk_size
-        # None means: PGFANOUT_S3_UPLOAD_THREADS, else the default.
+        # None means env (PGFANOUT_S3_UPLOAD_THREADS), else default.
         self._upload_threads = (
             _upload_threads_from_env() if upload_threads is None else upload_threads
         )
@@ -849,12 +845,13 @@ def _is_not_found(exc: BaseException) -> bool:
 
     * boto3 head_object on AWS → ClientError with code ``404`` and
       HTTP status 404.
-    * boto3 get_object / delete_object on AWS → ClientError with code
-      ``NoSuchKey``.
+    * delete_object normally succeeds for absent keys; ``NoSuchKey`` is
+      matched in case a backend raises it.
     * Some S3-compatible stores (e.g. Ceph RGW) return ``NotFound``.
     * ``NoSuchBucket`` is not matched by code, but S3 returns it with HTTP
       404, so the status fallback below treats a missing bucket as not
-      found too (``exists()`` is False, ``size()`` is 0).
+      found too (``exists()`` is False, ``size()`` is 0, and ``delete()``
+      swallows a missing bucket).
     """
     # Avoid the import-time cost of botocore.exceptions on local-only
     # invocations by doing a lazy isinstance-ish match.
@@ -955,7 +952,6 @@ def list_dir(uri: str, *, s3_client=None) -> list[str]:
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter="/"):
             for obj in page.get("Contents", []) or []:
                 name = obj["Key"][len(prefix) :]
-                # Skip "directory marker" objects (key == prefix).
                 if name:
                     names.add(name)
             for cp in page.get("CommonPrefixes", []) or []:
@@ -1043,7 +1039,7 @@ def localize(blob: Blob) -> Iterator[str]:
     # created in the OS-default temp dir so the caller doesn't need
     # write access to any specific location.  ``delete=False`` lets us
     # close the file before handing the path off to a subprocess
-    # (Windows and some Linux setups refuse concurrent opens).
+    # (Windows refuses a second open of an open file).
     tmp = tempfile.NamedTemporaryFile(
         prefix="backup-localize-",
         suffix=".blob",

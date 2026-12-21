@@ -144,8 +144,8 @@ def test_parse_s3_uri_rejects_malformed(bad_uri):
 def _stub_client():
     """Return (stubbed_client, stubber) both activated and ready to use.
 
-    Uses botocore's Stubber instead of moto so we don't add another test
-    dependency.  The returned client looks exactly like a real boto3
+    Uses botocore's Stubber so these unit tests stay in-process (no moto
+    server).  The returned client looks exactly like a real boto3
     client to code under test, but every API call is intercepted and
     compared against a pre-programmed list of expected requests.
     """
@@ -285,11 +285,6 @@ def test_s3_blob_read_in_chunks():
 # ---------------------------------------------------------------------------
 # S3Blob: write / multipart paths
 # ---------------------------------------------------------------------------
-
-
-# Small part size so our tests exercise the multi-part path without
-# allocating megabytes.  S3Blob enforces the 5 MiB real-world minimum;
-# we monkeypatch it down to 16 bytes per test via a direct constructor.
 
 
 def _stub_multipart_upload(stub, bucket, key, parts: list[bytes], upload_id="UP1"):

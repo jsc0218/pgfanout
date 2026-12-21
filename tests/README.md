@@ -42,8 +42,8 @@ build check. See [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 | File                              | What it covers                                                        |
 |-----------------------------------|-----------------------------------------------------------------------|
-| `test_common.py`                  | `ConnInfo`, `psql_query/exec`, `stream_subprocess_to_sink`, `stream_source_to_subprocess`, `_real_fd` / OS-direct fast-path |
-| `test_cancel.py`                  | SIGINT-driven subprocess + connection cancellation, `tracked_connection` semantics |
+| `test_common.py`                  | `_format_psql_row` / `_format_psql_value`, `ConnInfo` (`psql_args` / `env`), `apply_config_defaults`, `stream_subprocess_to_sink`, `stream_source_to_subprocess`, `_real_fd` / OS-direct fast-path |
+| `test_cancel.py`                  | `register_conn` / `unregister_conn`, `tracked_connection`, `cancel_workers`, `_terminate_if_cancelled`, `run_cancellable` (SIGTERM of subprocesses); the SIGINT tests are in `test_storage.py` |
 | `test_snapshot.py`                | `export_snapshot`, snapshot-holder watchdog, dump-side progress monitor |
 | `test_storage.py`                 | `LocalBlob`, `S3Blob` (via `botocore.stub.Stubber`), multipart upload, the parallel S3 reader, `localize`, scheme-aware path helpers |
 | `test_pg_restore_stderr.py`       | Classification of `pg_restore` stderr: benign "already exists" triplets vs. real failures |

@@ -52,9 +52,7 @@ Schema discovery and snapshot timing (known limitation):
     unaffected in practice.
 
 DDL for each table is produced by a short-lived ``pg_dump`` subprocess
-whose stdout is piped directly into a ``Blob`` via
-:func:`~common.stream_subprocess_to_sink`, so gigabyte-sized dumps
-don't materialize on local disk when targeting S3.
+(see :func:`export_ddl`).
 
 Works with any heap table regardless of schema or column types.
 
@@ -73,8 +71,10 @@ Parameters:
                --schema        (single-table mode only; default: 'public')
                --num-parts     (default: 4)
                --output-dir    (local path or s3://... URI; default: /tmp)
-               --retries       (max retries for failed parts; default: 0)
+               --retries       (max retries for failed parts; default: 0, no retry)
                --config        (path to pgfanout.toml; auto-detected)
+               --log-format    (text or json; default: text)
+               --log-level     (debug, info, warning, error; default: info)
 
 Single-table mode (explicit --table):
     pgfanout-dump \\
@@ -93,6 +93,10 @@ Database-level mode (omit --table):
     Discovers all user schemas and tables.  Creates nested
     "directories" (real on local disk, key prefixes in S3):
     <output-dir>/<schema>/<table>/
+
+    Materialized views go to <schema>/<matview>/ (DDL only, plus a
+    marker file).  global_pre_data.dump and global_post_data.dump are
+    written at the top level of <output-dir>.
 """
 
 import argparse
@@ -189,7 +193,6 @@ def detect_page_ranges(
         if lo >= total_pages:
             break
 
-    # Open-ended last range: defensive, covers pages beyond the measured size.
     last_lo, _ = ranges[-1]
     ranges[-1] = (last_lo, 2**32 - 1)
     return ranges
@@ -199,7 +202,7 @@ def detect_page_ranges(
 # Disk space check
 # ---------------------------------------------------------------------------
 
-DISK_SPACE_MARGIN = 1.2  # 20 % headroom for binary COPY overhead and DDL files
+DISK_SPACE_MARGIN = 1.2  # 20 % headroom for binary COPY overhead, DDL files, filesystem bookkeeping
 
 
 def check_disk_space(
@@ -310,7 +313,6 @@ def export_ddl(
     if snapshot_id:
         base_args.extend(["--snapshot", snapshot_id])
 
-    # pre-data: plain SQL.
     with pre_data.open_write() as sink:
         stream_subprocess_to_sink(
             [*base_args, "--section", "pre-data"],
@@ -319,7 +321,6 @@ def export_ddl(
             label=f"pg_dump --section=pre-data for {qtable}",
         )
 
-    # post-data: custom format.
     with post_data.open_write() as sink:
         stream_subprocess_to_sink(
             [*base_args, "--section", "post-data", "-Fc"],
@@ -347,8 +348,6 @@ def _export_global_section(
     per-table objects (``-T '*.*'``) while keeping standalone ones.
     Output is pg_dump custom format (``-Fc``) for dependency ordering.
 
-    Used for both global pre-data (extensions, types, enums, domains,
-    standalone functions) and global post-data (event triggers, rules).
     Only used in database-level mode.
     """
     blob = make_blob(storage_join(output_dir, filename))
@@ -373,13 +372,11 @@ def export_global_pre_data(
     output_dir: str,
     snapshot_id: str,
 ) -> None:
-    """Export database-wide pre-data (extensions, types, enums, domains).
+    """Export global pre-data (extensions, types, enums, domains, standalone functions).
 
     Per-table ``pg_dump -t`` does not capture these objects.  If a
     table column uses ``citext`` or a custom enum, the per-table
     ``CREATE TABLE`` will fail on restore unless the type exists first.
-
-    Only used in database-level mode.
     """
     _export_global_section(conn, output_dir, snapshot_id, "pre-data", GLOBAL_PRE_DATA_FILENAME)
 
@@ -389,12 +386,10 @@ def export_global_post_data(
     output_dir: str,
     snapshot_id: str,
 ) -> None:
-    """Export database-wide post-data (event triggers, standalone rules).
+    """Export global post-data (event triggers, rules).
 
     Restored after all per-table post-data so that event triggers
     don't fire during the restore's own DDL operations.
-
-    Only used in database-level mode.
     """
     _export_global_section(conn, output_dir, snapshot_id, "post-data", GLOBAL_POST_DATA_FILENAME)
 
@@ -436,10 +431,8 @@ def dump_sequences(
     ``sequences.sql``.  The file is applied by ``parallel_restore.py``
     after data loading.
 
-    For standalone sequences (not owned by any column), ``pg_dump -t``
-    does not include a CREATE SEQUENCE statement.  This function detects
-    them and prepends their DDL to ``pre_data.sql`` so that the table's
-    DEFAULT expression can reference the sequence at restore time.
+    Standalone sequences also get their CREATE SEQUENCE DDL prepended to
+    ``pre_data.sql`` (see :func:`_prepend_standalone_seq_ddl`).
 
     Sequences are non-transactional: their values are globally visible
     regardless of snapshot isolation, so this function does not need
@@ -492,7 +485,6 @@ def dump_sequences(
     if standalone:
         _prepend_standalone_seq_ddl(conn, standalone, output_dir)
 
-    # --- Export setval() for all sequences ---
     stmts: list[str] = []
     for seq_schema, seq_name in all_seqs:
         qseq = qualified_name(seq_schema, seq_name)
@@ -618,8 +610,8 @@ def export_snapshot(conn: ConnInfo) -> tuple[psycopg.Connection, str]:
         sys.exit(1)
 
     try:
-        # Disable timeouts: the holder sits idle for the entire multi-table
-        # loop, and server defaults for statement_timeout or
+        # Disable timeouts: the holder stays open for the whole dump, so
+        # server defaults for statement_timeout or
         # idle_in_transaction_session_timeout could kill it mid-dump.
         pg.execute("SET statement_timeout = 0")
         pg.execute("SET idle_in_transaction_session_timeout = 0")
@@ -691,10 +683,11 @@ def snapshot_watchdog(
     """Probe the holder connection and cancel workers if it dies.
 
     If the holder session dies unexpectedly (server restart, OOM kill,
-    network drop), the exported snapshot becomes invalid and every COPY
-    worker will eventually fail with ``snapshot ... does not exist``.
-    Detecting the death early and cancelling all workers avoids waiting
-    for each worker to time out individually.
+    network drop), the exported snapshot becomes invalid.  Workers already
+    past their snapshot import are unaffected, but workers and
+    ``pg_dump --snapshot`` calls started later fail immediately with
+    ``snapshot ... does not exist``.  Detecting the death early stops the
+    run before the remaining tables start.
 
     Runs as a daemon thread; exits when *stop_event* is set or the
     probe raises.  The probe is a trivial ``SELECT 1`` round-trip — cheap
@@ -738,17 +731,13 @@ def copy_range(
     *qtable* is a schema-qualified, double-quoted identifier
     (e.g. ``"public"."mytable"``).
 
-    Shells out to ``psql`` and pipes its ``COPY (…) TO STDOUT`` binary
-    output straight into *output* (a :class:`storage.Blob`) via
-    :func:`~common.stream_subprocess_to_sink`.  Keeping the data bytes
-    inside a single native subprocess — libpq buffer → psql → pipe →
-    sink — avoids the per-chunk Python/GIL overhead a psycopg
-    ``Copy.read()`` loop would incur on this hot path, which measurably
-    throttled parallel dumps (GIL contention dropped throughput well
-    below single-thread `psql` speed).  Using a TID range scan
-    (PostgreSQL 14+) on ``ctid`` so each worker touches only its
-    assigned heap pages — no coordination, no full table scans, no
-    column knowledge.
+    Shells out to ``psql`` and pipes its binary ``COPY (…) TO STDOUT``
+    into *output* (see the module "Data plane" section).  Keeping the
+    data bytes out of Python avoids the per-chunk GIL overhead a psycopg
+    ``Copy.read()`` loop would incur, which measurably throttled
+    parallel dumps (GIL contention dropped throughput well below
+    single-thread ``psql`` speed).  The TID range scan (PostgreSQL 14+)
+    on ``ctid`` lets each worker touch only its assigned heap pages.
 
     The snapshot-importing ``BEGIN``, ``SET TRANSACTION SNAPSHOT`` and
     terminating ``COMMIT`` live inside the same psql session as the
@@ -817,7 +806,6 @@ def copy_range(
                 bytes_callback=lambda n, i=part_index: bytes_written.__setitem__(i, n),
             )
         elapsed = time.time() - start
-        # bytes_written holds the final callback total.
         total = bytes_written[part_index]
         LOG.info(
             "[part %d] Done in %.1fs (%.2f GB)",
@@ -892,13 +880,10 @@ def progress_monitor(
     """Report live throughput by polling the workers' shared byte counter.
 
     Runs in a daemon thread alongside the COPY workers.  Each worker
-    updates ``bytes_written[part_index]`` per chunk (an fstat poll about
-    once a second for local files, per write on the S3 path); this thread
+    updates ``bytes_written[part_index]`` via the ``bytes_callback`` of
+    ``stream_subprocess_to_sink`` (see :func:`copy_range`); this thread
     sums the snapshot every :data:`PROGRESS_INTERVAL` seconds and logs
     the delta-based throughput.
-
-    Works for any storage backend — local files, S3, etc. — because the
-    source of truth is the in-process counter, not the filesystem.
     """
     prev_total = 0
     prev_snapshot: dict[int, int] = {}
@@ -907,8 +892,9 @@ def progress_monitor(
         stop_event.wait(PROGRESS_INTERVAL)
         if stop_event.is_set():
             break
-        # dict.items() is atomic under the GIL; a concurrent update
-        # is harmless because we only need an approximate snapshot.
+        # Keys are pre-seeded and never added or removed, so copying the
+        # dict is safe; values may be slightly stale, which is fine for
+        # an approximate snapshot.
         snapshot = dict(bytes_written.items())
         now = time.time()
         total = sum(snapshot.values())
@@ -1092,7 +1078,7 @@ def dump_table(
         return True
 
     LOG.info(
-        "\nExporting %d partitions from %s (binary format)",
+        "\nExporting %d parts from %s (binary format)",
         len(ranges),
         display_table,
         extra={"num_parts": len(ranges), "table": display_table},
@@ -1102,7 +1088,6 @@ def dump_table(
 
     results: dict[int, dict] = {}
     bytes_written: dict[int, int] = {i: 0 for i in range(1, len(ranges) + 1)}
-    # make_blob dispatches on scheme (local path vs s3://).
     blobs: dict[int, Blob] = {
         i: make_blob(storage_join(output_dir, f"part{i}.bin")) for i in range(1, len(ranges) + 1)
     }
@@ -1190,8 +1175,6 @@ def dump_matview(
     LOG.info("\nExporting DDL for materialized view %s...", display)
     export_ddl(conn, schema, matview, pre_data_blob, post_data_blob, snapshot_id)
 
-    # The marker's only job is to exist; parallel_restore checks for it
-    # to route the directory through the matview-refresh path.
     marker = make_blob(storage_join(output_dir, MATVIEW_MARKER_FILENAME))
     with marker.open_write():
         pass
@@ -1237,7 +1220,7 @@ def main() -> None:
         "--retries",
         type=int,
         default=None,
-        help="Optional. Max retries for failed COPY workers (default: 0, no retry)",
+        help="Optional. Max retries for failed parts (default: 0, no retry)",
     )
     args = parser.parse_args()
 
@@ -1269,10 +1252,11 @@ def main() -> None:
         # Suppress the Python traceback and exit with a clean code.
         sys.exit(1)
     except psycopg.Error as exc:
-        # Control-plane failures (catalog queries racing with DDL, a
-        # dropped snapshot-holder connection or watchdog/commit error).
-        # ``str(exc)`` carries SQLSTATE and detail; one ERROR line beats
-        # a traceback.  (export_snapshot handles its own errors.)
+        # Control-plane failures such as catalog queries racing with DDL
+        # or check_disk_space / detect_page_ranges / dump_sequences query
+        # errors.  ``str(exc)`` carries SQLSTATE and detail; one ERROR
+        # line beats a traceback.  export_snapshot and the watchdog
+        # handle their own errors.
         LOG.error("ERROR: %s", exc)
         sys.exit(1)
 
@@ -1345,7 +1329,8 @@ def _run_dump(conn: ConnInfo, args: argparse.Namespace) -> None:
     try:
         if multi:
             LOG.info(
-                "Exporting global pre-data (extensions, types, enums, domains, standalone functions)..."
+                "Exporting global pre-data "
+                "(extensions, types, enums, domains, standalone functions)..."
             )
             export_global_pre_data(conn, args.output_dir, snapshot_id)
 

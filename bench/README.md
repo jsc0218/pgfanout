@@ -124,7 +124,8 @@ against when the CI job (which only runs 1 and 2 jobs) is not enough.
 Machine: AWS c6id.8xlarge (32 vCPU, Intel Xeon Platinum 8375C, local NVMe
 for the server and the dumps), Ubuntu with Linux 7.0, Python 3.14,
 PostgreSQL 18.7 in a container on the same host, default stabilisation
-(`fsync` off). The S3 runs used a bucket in the same region as the instance.
+(`fsync` off; for build-to-build comparison, not for publishing). The S3 runs
+used a bucket in the same region as the instance.
 Each cell is the median of 3 interleaved rounds after a warm-up, in seconds,
 with the minimum and maximum in brackets. Dump and restore use the same
 number of workers (parts).
@@ -160,8 +161,9 @@ Reading them:
   Local dump at 8 workers is the exception: it sits close to the limit of
   one Python process and flips between about 3.0s and 3.7s on the same code,
   so allow about 15% there (the median of 7 rounds was 3.5s).
-- Nothing gets faster past 16 workers. Dump is limited by the one Python
-  process (about 1 GB/s to S3), restore by PostgreSQL.
+- Nothing gets faster past 8 workers, except local dump, which still gains up
+  to 16. Dump is limited by the one Python process (about 1 GB/s to S3), restore
+  by PostgreSQL.
 - Absolute times move by about 10% from one machine or day to the next, so
   rerun the previous build on the same machine in the same session before
   calling a regression from these numbers alone.

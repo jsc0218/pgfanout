@@ -13,9 +13,10 @@ Connection settings come from the standard libpq environment variables
 (PGHOST, PGPORT, PGUSER, PGPASSWORD). Needs psql, pg_dump and pg_restore on
 PATH, with the same major version as the server.
 
-Variants are given as NAME=KIND[:ARG]:
+Variants are given as NAME=KIND[:ARG][@JOBS]:
     base=pgfanout:/path/to/venv/bin    pgfanout-dump/-restore found in that dir
     pg_dump=pgdump                     pg_dump -Fd -Z 0 / pg_restore baseline
+A trailing @N pins the variant to N jobs in a --jobs-sweep run.
 
 Example:
     python3 bench/bench.py --variant pr=pgfanout:.venv/bin \\
@@ -47,7 +48,8 @@ BIG_ROW_BYTES = 172
 
 
 def cpu_info() -> dict[str, object]:
-    """CPU model and core/thread layout (Linux only; empty elsewhere).
+    """CPU model and core/thread layout (model and core layout need Linux
+    lscpu; elsewhere only logical_cpus).
 
     os.cpu_count() reports logical CPUs, which on a cloud VM are usually
     hyper-threads, so it overstates how many real cores a parallel job has.
@@ -151,7 +153,7 @@ def s3_split(uri: str) -> tuple[str, str]:
 
 def s3_client():
     # boto3 is only needed for --storage, so import it lazily. The endpoint
-    # and region follow the same variables pgfanout reads (see its README).
+    # and region follow the same variables pgfanout reads (see docs/s3.md).
     try:
         import boto3
     except ImportError:

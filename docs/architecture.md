@@ -9,7 +9,8 @@ then covers the data plane in more detail.
 pgfanout-dump                          pgfanout-restore (database level)
 ─────────────                          ────────────────
   1. pg_export_snapshot()                0.  global_pre_data.dump
-       (psycopg, held open)                  (extensions, types, enums),
+       (psycopg, held open)                  (extensions, types, enums, domains,
+                                             standalone functions),
   2. pg_dump DDL                             then create schemas
        pg_dump → stream → Blob           1.  per table: drop, create from
        (global_pre_data.dump,                pre_data.sql, then COPY FROM workers:
@@ -19,7 +20,7 @@ pgfanout-dump                          pgfanout-restore (database level)
        psql TO STDOUT → stream → Blob    2b. foreign keys (after all PKs)
   4. sequences.sql                       2c. setval() sequences
                                          2d. global_post_data.dump
-                                             (event triggers, standalone rules)
+                                             (event triggers, rules)
                                          3.  ANALYZE
                                          4.  materialized views
                                              (create, refresh, index, analyze)

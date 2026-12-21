@@ -13,6 +13,10 @@ Database-level (multi-table) tests:
   - Multi-table dump + restore within a single schema, with FK constraints.
   - Multi-schema dump + restore across schemas, with schema re-creation.
 
+Further tests cover enum, extension, event trigger, matview, composite and
+domain types, special-character names, standalone sequences, config/password_env,
+JSON logging and dump retry.
+
 Expects a running Postgres server.  Connection is configured via
 standard PG environment variables (PGHOST, PGPORT, PGUSER, PGPASSWORD).
 
@@ -233,8 +237,8 @@ def test_ddl_files_present(dump_4):
 def test_dump_output_4_parts(dump_4):
     """A 4-part dump creates non-empty binary part files.
 
-    Verifies the TID-range partitioning logic produces data for every
-    requested partition when the table has enough pages.
+    Verifies every part file that is produced is non-empty (the dump
+    clamps to the page count).
     """
     _assert_dump_parts_nonempty(dump_4)
 

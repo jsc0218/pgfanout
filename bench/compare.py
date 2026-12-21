@@ -7,8 +7,8 @@ slower than the base by more than --threshold. A change smaller than
 --min-abs seconds is ignored, so tiny absolute differences on a fast
 benchmark cannot trip the check. An optional reference variant (e.g.
 pg_dump) is reported as a ratio for context and never gates, and neither does
---single, a variant of the same build run with one job, whose speedup over the
---pr variant is shown as a second table. For a --jobs-sweep run the variants
+--single, a variant of the same build run with one job; the speedup of the
+--pr build over it is shown as a second table. For a --jobs-sweep run the variants
 are named NAME@JOBS (e.g. --base base@2 --pr pr@2 --single pr@1).
 
 The Markdown goes to stdout. The exit status is 1 only when a regression

@@ -4,7 +4,8 @@ Uses fakes for psycopg.Connection / cursor so we don't need a live
 Postgres — the integration suite (test_parallel_backup.py) covers the
 real end-to-end path.  These tests catch regressions in the control flow
 (watchdog stop-event, probe-raises → cancel_workers(), graceful close
-of a dead connection).
+of a dead connection), plus the export_snapshot error paths and the dump
+progress_monitor.
 """
 
 import threading
