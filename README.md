@@ -152,11 +152,9 @@ docker run --rm \
         --output-dir s3://my-bucket/dumps/mydb'
 ```
 
-Restore with `pgfanout-restore --input-dir s3://my-bucket/dumps/mydb` into a fresh
-database (`--database mydb_restored`). For local files, mount a directory
-(`-v "$PWD/dump:/out"`, `--output-dir /out`). Use an image whose PostgreSQL major
-version matches your server's; the available tags, building it yourself and memory
-sizing are in [docs/docker.md](docs/docker.md).
+Restore into a fresh database (`--database mydb_restored`). Local-file mounts, the
+available tags, building the image yourself, matching the PostgreSQL major version
+and memory sizing are in [docs/docker.md](docs/docker.md).
 
 ## 🔧 CLI reference
 

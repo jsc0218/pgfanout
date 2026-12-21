@@ -16,8 +16,8 @@ python3 tests/run_local.py
 
 Against a Postgres you already have running, install the test
 dependencies and point the standard libpq environment variables at it.
-The client tools on your `PATH` must be the same major version as the
-server, since `pg_dump` refuses to talk to a newer one.
+The client tools on your `PATH` must match the server's major version (see
+the README's [Install](../README.md#-install) section).
 
 > **Warning:** the suite drops and recreates the databases
 > `parallel_backup_test` and `special_chars_test` on that server, and drops
@@ -48,6 +48,7 @@ build check. See [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 | `test_storage.py`                 | `LocalBlob`, `S3Blob` (via `botocore.stub.Stubber`), multipart upload, the parallel S3 reader, `localize`, scheme-aware path helpers |
 | `test_pg_restore_stderr.py`       | Classification of `pg_restore` stderr: benign "already exists" triplets vs. real failures |
 | `test_phase_orchestration.py`     | Database-level restore phases forward `--index-jobs` to pg_restore (regression guard for serial FK validation) |
+| `test_bench_compare.py`           | `bench/compare.py`: the verdict that fails the Benchmark job, and its reports |
 | `test_parallel_backup.py`         | End-to-end dump + restore round-trip on local disk                    |
 | `test_parallel_backup_s3.py`      | End-to-end dump + restore round-trip on S3 (via `moto.server`)        |
 

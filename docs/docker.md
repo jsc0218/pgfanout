@@ -11,10 +11,10 @@ Container Registry:
 
 ```bash
 docker pull ghcr.io/jsc0218/pgfanout:pg16            # latest release, PostgreSQL 16 client
-docker pull ghcr.io/jsc0218/pgfanout:0.0.3-pg16      # one release (version without the v)
+docker pull ghcr.io/jsc0218/pgfanout:0.0.2-pg16      # one release (version without the v)
 ```
 
-`:latest` (and the plain version, such as `:0.0.3`) is the PostgreSQL 18 image.
+`:latest` (and the plain version, such as `:0.0.2`) is the PostgreSQL 18 image.
 Every change to the code or the `Dockerfile` on `main` also updates `:edge` (PostgreSQL
 18) and `:edge-pg<N>`, which move with `main` and are not tied to a release. The
 examples below use `pgfanout:pg18`; substitute the registry name if you pull instead
@@ -62,5 +62,6 @@ multipart upload in progress. That is best effort: if the stop timeout
 in the bucket, so also add a lifecycle rule that aborts incomplete multipart uploads
 (see the README's S3 section).
 
-Memory per part file is 16 MiB x (upload threads + 1), so give the container a limit
-that covers `--num-parts` times that, plus some headroom.
+Give the container a memory limit that covers `--num-parts` times the per-part-file
+memory (see the [README's S3 section](../README.md#-s3-configuration)), plus some
+headroom.
