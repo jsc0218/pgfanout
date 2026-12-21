@@ -21,9 +21,8 @@ server on your `PATH`, and a **disposable** PostgreSQL server, because by
 default the harness changes server-wide settings (see
 [What the numbers mean](#what-the-numbers-mean)). That needs a superuser: it
 reads `pg_file_settings`, runs `ALTER SYSTEM` and reloads the configuration,
-and issues cluster-wide `CHECKPOINT`s. It turns `fsync` off for **every
-database on the server**, and only when the server is on the local machine.
-Do not point it at a shared or production server; use `--no-stabilize` there,
+and issues cluster-wide `CHECKPOINT`s. Do not point it at a shared or
+production server; use `--no-stabilize` there,
 which only needs permission to create and drop databases.
 
 ```bash
@@ -58,7 +57,7 @@ python3 bench/sweep_report.py sweep.json
 Results are keyed `NAME@JOBS`, and `--jobs` is ignored. A trailing `@N` on a
 variant pins it to `N` jobs, so it runs once as a reference row instead of at
 every count: `--variant pg_dump=pgdump@1` times `pg_dump` once with one job,
-which is the useful baseline because `pg_dump -j` cannot split a single table. Efficiency is the
+which is the useful baseline (see [One job against `pg_dump`](#one-job-against-pg_dump)). Efficiency is the
 speedup divided by the growth in job count, so about 100% means it still
 scales and a fall-off shows where the CPU, the server or the disk becomes the
 limit. Use a dataset large enough that the fixed startup cost (about 0.1-0.7s)
@@ -101,21 +100,6 @@ python3 bench/sweep_report.py s3-sweep.json
   server's disk, so its ceiling is often that disk, not S3.
 - S3 timings vary more than a local disk. Use at least 3 repeats and read the
   min-max column.
-
-## S3 in CI
-
-The Benchmark workflow also runs the dump and restore through S3: a local
-versitygw (a POSIX-backed S3 gateway; pinned release, HTTPS with a self-signed
-certificate, data on `/mnt`) stands in for S3, `bench.py --storage` runs the
-base and the PR against it, and `compare.py` applies the same rules as for the
-local run. HTTPS matters because boto3 only wraps each part in its
-trailing-checksum encoding over TLS. It catches breakage and large slowdowns in
-the S3 read and write paths, but the runner's 2 physical cores are shared by
-Postgres, `psql`, pgfanout and the server, so a dump to S3 scales little beyond
-2 jobs and a client-side cost can stay hidden. Use `--storage` on a dedicated
-machine for that. versitygw was chosen over SeaweedFS because it needs about a
-third of the CPU per dump, which leaves the runner's cores to the thing being
-measured.
 
 ## One job against `pg_dump`
 
@@ -171,7 +155,8 @@ connections per part for that worker count, measured at commit `ad9839a`:
 
 Reading them:
 
-- Compare a build against the same row, with the usual 5% and 0.2s rule.
+- Compare a build against the same row, with the 5% and 0.2s rule from
+  [What the numbers mean](#what-the-numbers-mean).
   Local dump at 8 workers is the exception: it sits close to the limit of
   one Python process and flips between about 3.0s and 3.7s on the same code,
   so allow about 15% there (the median of 7 rounds was 3.5s).
@@ -190,7 +175,8 @@ Reading them:
 
 By default the harness tunes the server for repeatability: it raises
 `max_wal_size` and `checkpoint_timeout`, runs `CHECKPOINT` and `sync` before
-each timed command, and turns `fsync` off (local servers only). All of it is
+each timed command, and turns `fsync` off (local servers only, and then for **every database on the
+server**). All of it is
 reset afterwards, to the settings that were there before, and the data
 written while `fsync` was off is flushed to disk first, as PostgreSQL
 requires when switching it back on. That makes the numbers good for
@@ -210,11 +196,21 @@ The **Benchmark** workflow runs this on pull requests that touch `src/` or
 `bench/` (the base branch against the PR, on the same runner) and on every
 push to `main` that touches them (the new commit against the one before it).
 It can also be started by hand from the Actions tab. It runs the dump and
-restore to local disk and then through S3 (see above), at 1 and 2 jobs, and
+restore to local disk and then through S3, at 1 and 2 jobs, and
 fails the job when `compare.py` finds a regression at 2 jobs in either (a
 manual run can turn that off with the `enforce` input). It never runs on a
 schedule.
-How it works, how stable it has been, and what it cannot detect (the runner
-has 2 physical cores with hyper-threads, and the server shares them with the
-clients) is documented at the top of
-[`.github/workflows/bench.yml`](../.github/workflows/bench.yml).
+
+The S3 leg uses a local versitygw (a POSIX-backed S3 gateway; pinned release,
+HTTPS with a self-signed certificate, data on `/mnt`) in place of S3, with
+`bench.py --storage` running the base and the PR against it. HTTPS matters
+because boto3 only wraps each part in its trailing-checksum encoding over TLS.
+It catches breakage and large slowdowns in the S3 read and write paths, but the
+runner's 2 physical cores (with hyper-threads) are shared by Postgres, `psql`,
+pgfanout and the server, so a dump to S3 scales little beyond 2 jobs and a
+client-side cost can stay hidden. Use `--storage` on a dedicated machine for
+that. versitygw was chosen over SeaweedFS because it needs about a third of the
+CPU per dump, which leaves the runner's cores to the thing being measured.
+
+How the workflow works, how stable it has been, and what it cannot detect is
+documented at the top of [`.github/workflows/bench.yml`](../.github/workflows/bench.yml).
