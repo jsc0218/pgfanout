@@ -73,14 +73,12 @@ path (`psql -f`, `pg_restore`): local blobs are zero-copy, S3 blobs are streamed
 
 ## The data path
 
-For local files, Python never touches the payload bytes in the COPY path.
-For S3 it relays them chunk by chunk, because the multipart upload needs the
-bytes in Python.
-
 `pgfanout.common.stream_subprocess_to_sink` (dump) and
 `pgfanout.common.stream_source_to_subprocess` (restore) connect the `psql`
 subprocess to the `Blob` via one of two paths, picked automatically per
-call based on the destination type.
+call based on the destination type. For local files Python never touches the
+payload bytes; for S3 it relays them chunk by chunk, because the multipart upload
+needs the bytes in Python.
 
 ```
  Path 1: a local file (no Python in the data path)
@@ -109,12 +107,9 @@ Used when the `Blob` exposes a real OS file descriptor, which is every
 `LocalBlob`. The helpers hand the fd straight to `subprocess.Popen` as
 `stdout=` (dump) or `stdin=` (restore). `Popen` calls `dup2(fd, 1/0)` in the
 child, so the subprocess writes to (or reads from) the file through its own
-libc `write()` / `read()` calls. There is no Python in the data path of the
-pgfanout process, and no GIL traffic from the streaming step, so N parallel
-workers do not contend on the GIL.
-
-A small daemon thread polls `os.fstat(fd).st_size` once a second to feed live
-progress into the shared `bytes_written` dict that `progress_monitor`
+libc `write()` / `read()` calls. With no GIL traffic from the streaming step, N
+parallel workers do not contend on it. A small daemon thread polls
+`os.fstat(fd).st_size` to feed the `bytes_written` dict that `progress_monitor`
 consumes.
 
 ## Path 2: Python read/write fallback
@@ -128,17 +123,15 @@ visible when the upload is completed with the list of parts). A
 per-chunk `bytes_callback` updates. This is also the path used by tests that
 hand in `io.BytesIO`.
 
-For S3 the writer also overlaps reading and uploading: full parts are sent on
-background threads (`PGFANOUT_S3_UPLOAD_THREADS`, see [S3 configuration](s3.md)), so the
-reader can keep draining `psql` while a part is on the wire. At most that many
-parts are in flight, which bounds RAM per file.
-A failed upload is raised on a later write or at close, and the multipart
+The writer overlaps reading and uploading: full parts are sent on background
+threads (`PGFANOUT_S3_UPLOAD_THREADS`, see [S3 configuration](s3.md)), so the
+reader keeps draining `psql` while a part is on the wire. That bounds RAM per
+file. A failed upload is raised on a later write or at close, and the multipart
 upload is aborted once the parts still in flight have finished.
 
 Each part also carries a CRC32 that pgfanout computes with `zlib` and sends as
 a header (the upload is created with `ChecksumAlgorithm=CRC32`, and each part's
-checksum is repeated in `CompleteMultipartUpload`), so a store that verifies it checks every part.
-boto3's default instead streams each part through a Python wrapper with a
+checksum is repeated in `CompleteMultipartUpload`), so a store that verifies it checks every part. boto3's default instead streams each part through a Python wrapper with a
 trailing checksum, which costs far more CPU under the GIL.
 
 Over TLS requests are also sent as `UNSIGNED-PAYLOAD` (`payload_signing_enabled`
@@ -151,7 +144,7 @@ On restore each S3 part is read by `_S3ParallelReader`: ranged GETs of 16 MiB ov
 (`Range: bytes=a-b`) returns just that slice of the object, so slices can be
 fetched side by side and reassembled in order; one GET stream (about 100 MB/s) is
 slower than a Postgres COPY. Every range must match the first one's ETag and the
-object size. Local files are read as before. See `bench/README.md` for choosing the value.
+object size. See [S3 configuration](s3.md) for choosing the thread count.
 
 ## Common to both paths
 
