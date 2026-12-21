@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run all backup tests locally using Docker (PG17 client and server).
 
-Spins up a Postgres 17 container, then runs each test script inside a
-second container on the same network.
+Spins up a Postgres 17 container, then runs one pytest invocation inside
+a second container that uses host networking.
 
 Usage (from repo root):
     python3 tests/run_local.py

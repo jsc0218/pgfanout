@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Parallel COPY-FROM restore of part files produced by parallel_dump.py.
 
-Each part file (``part*.bin``, PostgreSQL binary COPY format) is
+Each part file (``part<N>.bin``, PostgreSQL binary COPY format) is
 streamed straight from storage into the target table via a ``psql``
 subprocess running ``COPY ... FROM STDIN WITH (FORMAT binary)``.  Parts
 load concurrently; each worker runs an independent implicit
-transaction that commits on success and rolls back on failure, so a
-retry of a failed part is always safe.
+transaction that commits on success and rolls back on failure (see
+:func:`copy_part`), so a retry of a failed part is safe.
 
 Data plane — stays out of Python:
     Each worker opens the part :class:`~storage.Blob` and pumps its
@@ -79,10 +79,10 @@ Database-level mode (omit --table):
       Phase 0  — global pre-data (extensions, types, enums, domains,
                standalone functions) + schema creation
       Phase 1  — load all tables (data only, no indexes)
-      Phase 2a — PKs, indexes, unique constraints (no FKs)
+      Phase 2a — PKs, indexes, unique constraints, triggers (no FKs)
       Phase 2b — FK constraints (after all PKs exist)
       Phase 2c — sequence values (setval to dump-time positions)
-      Phase 2d — global post-data (event triggers, standalone rules)
+      Phase 2d — global post-data (event triggers, rules)
       Phase 3  — ANALYZE all tables
       Phase 4  — materialized views (create, refresh, index, analyze)
 """
@@ -204,12 +204,8 @@ def apply_ddl(conn: ConnInfo, ddl: Blob) -> None:
 
     Used for plain-SQL scripts (pre-data CREATE TABLE, sequences,
     matview pre-data).  Post-data is in pg_dump custom format and
-    restored via ``restore_table_post_data()``.
-
-    The DDL may live in S3 or on local disk — :func:`storage.localize`
-    hides the difference.  For local blobs the script is streamed
-    directly by psql (zero-copy); for S3 blobs it is downloaded to a
-    temp file first, then the temp file's path is passed to ``psql -f``.
+    restored via ``restore_table_post_data()``.  S3 blobs are localized
+    to a temp file first (see module docstring).
     """
     with localize(ddl) as path:
         result = run_cancellable(
@@ -321,16 +317,13 @@ def copy_part(
     (e.g. ``"public"."mytable"``).
 
     Shells out to ``psql`` running a single ``COPY FROM STDIN WITH
-    (FORMAT binary)`` and pumps *source* directly into its stdin via
-    :func:`~common.stream_source_to_subprocess`.  The payload bytes
-    therefore travel ``source → pipe → psql → libpq → Postgres`` inside
-    a single native subprocess — no Python on the hot path — which is
-    what avoids the GIL-serialised throughput collapse we observed with
-    psycopg's ``cursor.copy().write()`` loop in multi-threaded restores.
+    (FORMAT binary)`` and pumps *source* into its stdin via
+    :func:`~common.stream_source_to_subprocess` (see the module
+    docstring for why bulk data stays out of Python).
 
     ``ON_ERROR_STOP=1`` turns any server-side error into a non-zero
-    exit.  ``conn.psql_args()``
-    already supplies ``-X`` so no ``~/.psqlrc`` can interfere.
+    exit.  ``conn.psql_args()`` already supplies ``-X`` so no ~/.psqlrc
+    can interfere.
 
     Atomicity: ``psql`` runs the COPY in its own implicit transaction
     which commits on clean exit and rolls back on any error or on
@@ -454,7 +447,8 @@ def progress_monitor(
     and reuses it across every poll, instead of going through
     :func:`psql_query` (which opens, authenticates, and closes a fresh
     connection per call).  At ``PROGRESS_INTERVAL = 3s`` that's
-    ~1200 unnecessary connect/auth round-trips per hour on a remote PG — invisible on a local socket but measurable
+    ~1200 unnecessary connect/auth round-trips per hour on a remote PG —
+    invisible on a local socket but measurable
     against managed services (RDS, Aurora, Cloud SQL) and brief but real
     contention against ``max_connections`` on a 128-way restore.
 
@@ -575,10 +569,8 @@ def restore_table_data(
     fails loudly if dependents exist, avoiding silent data loss.
 
     If *max_retries* > 0, failed parts are re-attempted up to that many
-    times.  Each worker's ``COPY FROM STDIN`` runs inside the ``psql``
-    subprocess's own implicit transaction that commits only on success;
-    a failed worker rolls back and inserts zero rows, so retrying is
-    safe without any deduplication or upsert logic.
+    times.  A failed part inserts zero rows (see :func:`copy_part`), so
+    retrying needs no deduplication or upsert logic.
 
     Returns True on success, False if any part failed.
     """
@@ -762,14 +754,14 @@ def restore_table_post_data(
     skip_fk: bool = False,
     only_fk: bool = False,
 ) -> None:
-    """Apply post-data DDL (indexes, constraints) via pg_restore.
+    """Apply post-data DDL (indexes, constraints, triggers) via pg_restore.
 
     Called after the table's data is loaded (database-level mode: after
     *all* tables, so foreign-key constraints referencing other tables
     can be validated; also used per matview in Phase 4).
 
     In database-level mode, this is called in two sub-phases:
-      *skip_fk=True*  — PKs, indexes, unique constraints (Phase 2a)
+      *skip_fk=True*  — PKs, indexes, unique constraints, triggers (Phase 2a)
       *only_fk=True*  — FK constraints only (Phase 2b, after all PKs exist)
 
     In single-table mode, both are False (apply everything at once).
@@ -827,7 +819,7 @@ def _restore_global_dump(conn: ConnInfo, dump: Blob, label: str) -> None:
     """Restore a global pg_dump custom-format blob, tolerating "already exists".
 
     Used for both global pre-data (extensions, types) and global post-data
-    (event triggers, standalone rules).  ``pg_restore`` handles dependency
+    (event triggers, rules).  ``pg_restore`` handles dependency
     ordering; "already exists" warnings are expected and suppressed.
 
     Localizes the blob for the duration of the call so the same code
@@ -916,7 +908,8 @@ def _classify_pg_restore_stderr(stderr: str) -> list[list[str]]:
 
 
 def restore_global_pre_data(conn: ConnInfo, input_dir: str) -> None:
-    """Apply database-wide pre-data objects (extensions, types, enums, domains).
+    """Apply database-wide pre-data objects (extensions, types, enums, domains,
+    standalone functions).
 
     No-op when the dump was created without global pre-data (e.g. a
     single-table dump).
@@ -927,7 +920,7 @@ def restore_global_pre_data(conn: ConnInfo, input_dir: str) -> None:
 
 
 def restore_global_post_data(conn: ConnInfo, input_dir: str) -> None:
-    """Apply database-wide post-data objects (event triggers, etc.).
+    """Apply database-wide post-data objects (event triggers, rules).
 
     No-op when the dump contains no global post-data file.
     """
@@ -967,7 +960,7 @@ def _phase_0_pre_data(
     work: list[_WorkItem],
     matview_work: list[_WorkItem],
 ) -> None:
-    """Global pre-data (extensions, types, enums, domains) + schema creation.
+    """Global pre-data (extensions, types, enums, domains, standalone functions) + schemas.
 
     Must run before any per-table DDL because CREATE TABLE may reference
     extension types (e.g. citext, uuid) or custom enums/composites.
@@ -1024,7 +1017,7 @@ def _phase_2a_indexes(
     work: list[_WorkItem],
     index_jobs: int,
 ) -> None:
-    """PKs, indexes, unique constraints (no FKs).
+    """PKs, indexes, unique constraints, triggers (no FKs).
 
     FKs are deferred to Phase 2b because they reference PKs on other
     tables that may not exist yet at this point.
@@ -1068,20 +1061,21 @@ def _phase_2c_sequences(conn: ConnInfo, work: list[_WorkItem]) -> None:
 
 
 def _phase_2d_global_post_data(conn: ConnInfo, input_dir: str) -> None:
-    """Global post-data (event triggers, standalone rules).
+    """Global post-data (event triggers, rules).
 
-    Applied after all per-table DDL so that event triggers don't fire
-    during the restore's own CREATE TABLE / CREATE INDEX operations.
+    Applied after all base-table DDL (Phases 1-2c) so event triggers do not
+    fire during table creation and index builds; matview DDL in Phase 4
+    runs with them installed.
     """
     if is_cancelled():
         sys.exit(1)
-    _log_phase("2d", "Phase 2d: Applying global post-data (event triggers, etc.)...")
+    _log_phase("2d", "Phase 2d: Applying global post-data (event triggers, rules)...")
     restore_global_post_data(conn, input_dir)
 
 
 def _phase_3_analyze(conn: ConnInfo, work: list[_WorkItem]) -> None:
     """ANALYZE all tables to update planner statistics."""
-    _log_phase("3", "Phase 3: Updating statistics for all tables...")
+    _log_phase("3", "Phase 3: Running ANALYZE on all tables...")
     for schema, table, _table_dir in work:
         if is_cancelled():
             sys.exit(1)
@@ -1232,7 +1226,8 @@ def main() -> None:
         "--index-jobs",
         type=int,
         default=None,
-        help="Optional. Number of parallel pg_restore jobs for index/constraint builds (default: 1)",
+        help="Optional. Number of parallel pg_restore jobs for index/constraint builds "
+        "(default: 1)",
     )
     parser.add_argument(
         "--unlogged",
@@ -1249,7 +1244,7 @@ def main() -> None:
         "--retries",
         type=int,
         default=None,
-        help="Optional. Max retries for failed COPY workers (default: 0, no retry)",
+        help="Optional. Max retries for failed parts (default: 0, no retry)",
     )
     args = parser.parse_args()
 
@@ -1277,9 +1272,10 @@ def main() -> None:
     install_signal_handlers()
 
     # CalledProcessError from psql / pg_restore wrappers already has its
-    # stderr logged at ERROR by check_subprocess_result — letting the exception bubble to Python's default handler would
-    # tack a traceback onto the end, burying the useful error under
-    # stack-frame noise.  Catch at the top level and exit(1) cleanly.
+    # stderr logged at ERROR by check_subprocess_result — letting the exception
+    # bubble to Python's default handler would tack a traceback onto the end,
+    # burying the useful error under stack-frame noise.  Catch at the top
+    # level and exit(1) cleanly.
     #
     # ``psycopg.Error`` gets the same treatment: every ``psql_exec`` /
     # ``psql_query`` / ``tracked_connection`` site can raise it (DROP

@@ -150,7 +150,7 @@ image and memory sizing are in [docs/docker.md](https://github.com/jsc0218/pgfan
 | `--password`    | ✓        |         | Or via `password_env = "PGPASSWORD"` in config |
 | `--database`    | ✓        |         |                                               |
 | `--config PATH` |          | auto    | TOML file; see [Config file](https://github.com/jsc0218/pgfanout/blob/main/docs/config.md)    |
-| `--retries N`   |          | `0`     | Per-part retry budget on transient errors     |
+| `--retries N`   |          | `0`     | Retry budget per failed part                 |
 | `--log-format`  |          | `text`  | `text` or `json`                              |
 | `--log-level`   |          | `info`  | `debug`, `info`, `warning` or `error`         |
 
@@ -169,7 +169,8 @@ Output layout:
   (`pre_data.sql`, `post_data.dump`, `sequences.sql`, `part*.bin`).
 * Database-level mode: `<output-dir>/<schema>/<table>/` per table,
   plus top-level `global_pre_data.dump` and `global_post_data.dump`
-  for extensions, enums, event triggers, etc.
+  for extensions, types, enums, domains, standalone functions (pre-data)
+  and event triggers, rules (post-data).
 
 ### `pgfanout-restore`
 

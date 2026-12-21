@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone smoke test: verify S3 round-trip against an S3-compatible endpoint.
 
-Not part of the pytest suite — collected at module level via
+Not part of the pytest suite — excluded from pytest collection via
 ``conftest.py::collect_ignore`` because it talks to a real S3-compatible
 endpoint (AWS, Ceph RGW, MinIO, ...) and requires live credentials.
 

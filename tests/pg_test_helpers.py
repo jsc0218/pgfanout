@@ -1,7 +1,7 @@
 """Shared helpers for backup test scripts.
 
 Provides PostgreSQL connection constants, environment setup, and common
-psql wrapper functions used by test_parallel_backup.py.
+psql wrapper functions used by the test modules and conftest.py.
 """
 
 import os
