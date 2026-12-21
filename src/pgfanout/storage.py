@@ -260,8 +260,9 @@ def make_s3_client(
        * ``AWS_S3_VERIFY_SSL`` — ``false`` disables TLS verification
          (useful for Ceph with self-signed certs).  A path to a CA
          bundle is also accepted.  Default: verify.
-       * ``AWS_ENDPOINT_URL`` — also read, only to decide payload signing
-         (see :func:`_payload_signing_off`); not used as the endpoint.
+       * ``AWS_ENDPOINT_URL`` — read here only to decide payload signing
+         (see :func:`_payload_signing_off`).  When no endpoint is passed
+         explicitly, boto3 itself still honours it as the endpoint.
 
     3. boto3's default credential / config chain (``AWS_ACCESS_KEY_ID`` /
        ``AWS_SECRET_ACCESS_KEY``, ``~/.aws/*``, instance metadata, etc.);
@@ -851,8 +852,9 @@ def _is_not_found(exc: BaseException) -> bool:
     * boto3 get_object / delete_object on AWS → ClientError with code
       ``NoSuchKey``.
     * Some S3-compatible stores (e.g. Ceph RGW) return ``NotFound``.
-    * ``NoSuchBucket`` is deliberately not matched: a missing bucket is a
-      real error, not a missing key.
+    * ``NoSuchBucket`` is not matched by code, but S3 returns it with HTTP
+      404, so the status fallback below treats a missing bucket as not
+      found too (``exists()`` is False, ``size()`` is 0).
     """
     # Avoid the import-time cost of botocore.exceptions on local-only
     # invocations by doing a lazy isinstance-ish match.
