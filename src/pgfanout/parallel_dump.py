@@ -18,11 +18,11 @@ Data plane — stays out of Python:
     into a :class:`~storage.Blob` sink via
     :func:`~common.stream_subprocess_to_sink`, so the data bytes
     travel ``libpq → psql → pipe → sink`` inside a single native
-    subprocess.  Python only reads the pipe in a tight ``read()/
-    write()`` loop that releases the GIL on every syscall, which is
-    what lets N parallel workers scale linearly and matches the
-    throughput of hand-rolled ``psql \\copy TO file`` invocations
-    while still targeting ``s3://...`` transparently.
+    subprocess.  For local paths psql writes straight to the file; for
+    ``s3://...`` Python only reads the pipe in a tight ``read()/
+    write()`` loop that releases the GIL on every syscall.  Either way
+    N parallel workers scale linearly, matching hand-rolled
+    ``psql \\copy TO file`` invocations.
 
 Control plane — runs in Python via psycopg:
     Snapshot export and the hold-open transaction, catalog queries
@@ -40,7 +40,7 @@ Schema discovery and snapshot timing (known limitation):
     Practically: a table CREATEd between discovery and snapshot is
     silently missed (we never enumerate it, so we never dump it),
     and a table DROPped in that window surfaces as a loud
-    ``pg_dump --snapshot`` failure that aborts the run with a clear
+    failure (regclass lookup or ``pg_dump``) that aborts the run with a clear
     error — silent miss vs. loud abort, never silent corruption.
 
     Coordinating the two (running discovery inside the snapshot
@@ -67,13 +67,14 @@ Storage targets:
     ``AWS_S3_VERIFY_SSL=false`` for self-signed certificates).
 
 Parameters:
-    Required:  --host, --user, --password, --database
+    Required (CLI or config file):  --host, --user, --password, --database
     Optional:  --port          (default: 5432)
                --table         (single-table mode; omit for database-level)
                --schema        (single-table mode only; default: 'public')
                --num-parts     (default: 4)
                --output-dir    (local path or s3://... URI; default: /tmp)
                --retries       (max retries for failed parts; default: 0)
+               --config        (path to pgfanout.toml; auto-detected)
 
 Single-table mode (explicit --table):
     pgfanout-dump \\
@@ -158,12 +159,12 @@ def detect_page_ranges(
     table: str,
     num_parts: int,
 ) -> list[tuple[int, int]]:
-    """Query table size and split into *num_parts* page ranges for TID range scans.
+    """Query table size and split into up to *num_parts* page ranges for TID range scans.
 
     Returns contiguous, non-overlapping (lo_page, hi_page) tuples where each
     worker should scan ``ctid >= '(lo_page,0)' AND ctid < '(hi_page,0)'``.
-    The last range uses a very large hi_page to capture any pages added
-    between the size check and the snapshot export.
+    The last range is open-ended (very large hi_page) so rows on pages
+    beyond the measured size are still scanned.
 
     Returns an empty list for empty tables (0 pages).
     """
@@ -188,8 +189,7 @@ def detect_page_ranges(
         if lo >= total_pages:
             break
 
-    # Extend last range so rows on pages added after the size check
-    # (but before the snapshot) are still captured.
+    # Open-ended last range: defensive, covers pages beyond the measured size.
     last_lo, _ = ranges[-1]
     ranges[-1] = (last_lo, 2**32 - 1)
     return ranges
@@ -296,10 +296,7 @@ def export_ddl(
 
     Both sections stream straight into the *pre_data*/*post_data*
     :class:`Blob` sinks — for S3 that means the pg_dump bytes flow through
-    multipart-upload parts without ever being buffered on local disk.  We
-    drop pg_dump's ``-f`` argument and instead capture stdout (so the
-    binary custom-format payload and the plain-SQL pre-data are treated
-    uniformly), piped chunk-by-chunk into the blob.
+    multipart-upload parts without ever being buffered on local disk.
     """
     qtable = qualified_name(schema, table)
     base_args = [
@@ -313,7 +310,7 @@ def export_ddl(
     if snapshot_id:
         base_args.extend(["--snapshot", snapshot_id])
 
-    # pre-data: plain SQL on stdout, streamed straight into the blob.
+    # pre-data: plain SQL.
     with pre_data.open_write() as sink:
         stream_subprocess_to_sink(
             [*base_args, "--section", "pre-data"],
@@ -322,9 +319,7 @@ def export_ddl(
             label=f"pg_dump --section=pre-data for {qtable}",
         )
 
-    # post-data: custom format (binary) on stdout -> blob.  Previously
-    # pg_dump wrote directly to a local path via -f; now we stream so
-    # the same code path works for ``s3://`` destinations.
+    # post-data: custom format.
     with post_data.open_write() as sink:
         stream_subprocess_to_sink(
             [*base_args, "--section", "post-data", "-Fc"],
@@ -494,7 +489,6 @@ def dump_sequences(
     if not all_seqs:
         return
 
-    # --- Prepend standalone-sequence DDL to pre_data.sql ---
     if standalone:
         _prepend_standalone_seq_ddl(conn, standalone, output_dir)
 
@@ -595,7 +589,7 @@ def _prepend_standalone_seq_ddl(
 # ---------------------------------------------------------------------------
 
 
-SNAPSHOT_TIMEOUT = 30  # seconds for connect + pg_export_snapshot() response
+SNAPSHOT_TIMEOUT = 30  # libpq connect_timeout, seconds
 
 
 def export_snapshot(conn: ConnInfo) -> tuple[psycopg.Connection, str]:
@@ -774,12 +768,11 @@ def copy_range(
 
     *bytes_written* is a shared counter (``{part_index: int}``) that
     :func:`progress_monitor` reads to report throughput.  We publish
-    live updates into it via the ``bytes_callback`` hook that
-    ``stream_subprocess_to_sink`` fires after each sink-write — the
-    payload bytes themselves never enter Python, but the cumulative
-    *count* is cheap enough (one dict assignment per chunk) to keep
-    the progress display alive.  Reset to 0 on entry so retries don't
-    double-count a previous attempt.
+    updates into it via the ``bytes_callback`` hook of
+    ``stream_subprocess_to_sink``: for local files an ``fstat`` poll
+    about once a second (:data:`common._OS_DIRECT_PROGRESS_INTERVAL`),
+    per sink-write only on the Python fallback (S3).  Reset to 0 on
+    entry so retries don't double-count a previous attempt.
     """
     bytes_written[part_index] = 0
     LOG.info(
@@ -824,9 +817,7 @@ def copy_range(
                 bytes_callback=lambda n, i=part_index: bytes_written.__setitem__(i, n),
             )
         elapsed = time.time() - start
-        # Prefer the last callback value (already set in bytes_written)
-        # so restarts / S3 eventual-consistency quirks can't make the
-        # reported size disagree with what we actually streamed.
+        # bytes_written holds the final callback total.
         total = bytes_written[part_index]
         LOG.info(
             "[part %d] Done in %.1fs (%.2f GB)",
@@ -870,8 +861,8 @@ def copy_range(
                 "error": str(exc),
             }
     except OSError as exc:
-        # E.g. local disk full while streaming to a LocalBlob sink,
-        # or a network error while uploading to an S3Blob.
+        # E.g. open_write failing (permissions) or an S3 upload error.
+        # Local disk-full surfaces as CalledProcessError from psql.
         elapsed = time.time() - start
         LOG.error(
             "[part %d] FAILED after %.1fs (I/O): %s",
@@ -901,7 +892,8 @@ def progress_monitor(
     """Report live throughput by polling the workers' shared byte counter.
 
     Runs in a daemon thread alongside the COPY workers.  Each worker
-    updates ``bytes_written[part_index]`` after every chunk; this thread
+    updates ``bytes_written[part_index]`` per chunk (an fstat poll about
+    once a second for local files, per write on the S3 path); this thread
     sums the snapshot every :data:`PROGRESS_INTERVAL` seconds and logs
     the delta-based throughput.
 
@@ -952,7 +944,7 @@ def _log_dump_summary(
     num_parts: int,
     overall_elapsed: float,
 ) -> None:
-    """Log part-file sizes and aggregate throughput after a dump run.
+    """Log per-part status/elapsed, total size and average throughput.
 
     Uses the byte counts already recorded in *results* by each worker
     rather than re-statting the blob sink.  For S3-backed dumps this
@@ -964,7 +956,7 @@ def _log_dump_summary(
 
     LOG.info("\n%s", "=" * 60)
     LOG.info(
-        "Completed %d parts in %.1fs total",
+        "Finished %d parts in %.1fs total",
         num_parts,
         overall_elapsed,
         extra={"num_parts": num_parts, "elapsed_s": overall_elapsed, "bytes": total_bytes},
@@ -998,7 +990,7 @@ def _retry_failed_parts(
     """Re-run failed COPY workers up to *max_retries* times.
 
     Each retry deletes the partial blob before re-launching the worker
-    (so a corrupt write doesn't get overlaid by a shorter retry output).
+    (to start each retry clean).
     Modifies *results* and *bytes_written* in place.
     """
     for attempt in range(1, max_retries + 1):
@@ -1085,16 +1077,13 @@ def dump_table(
     qtable = qualified_name(schema, table)
     display_table = f"{schema}.{table}"
 
-    # --- Export table DDL ---------------------------------------------------
     pre_data_blob = make_blob(storage_join(output_dir, PRE_DATA_FILENAME))
     post_data_blob = make_blob(storage_join(output_dir, POST_DATA_FILENAME))
     LOG.info("Exporting DDL for %s (pre-data + post-data)...", display_table)
     export_ddl(conn, schema, table, pre_data_blob, post_data_blob, snapshot_id)
 
-    # --- Export sequence values --------------------------------------------
     dump_sequences(conn, schema, table, output_dir)
 
-    # --- Auto-detect page ranges from table size ---------------------------
     LOG.info("Auto-detecting page ranges for %s (%d parts)...", display_table, num_parts)
     ranges = detect_page_ranges(conn, schema, table, num_parts)
 
@@ -1111,13 +1100,9 @@ def dump_table(
     for i, (lo, hi) in enumerate(ranges, 1):
         LOG.info("  part %d: pages %d..%d", i, lo, hi)
 
-    # --- Launch parallel COPY workers --------------------------------------
     results: dict[int, dict] = {}
     bytes_written: dict[int, int] = {i: 0 for i in range(1, len(ranges) + 1)}
-    # make_blob dispatches on scheme: local paths produce LocalBlob,
-    # ``s3://…`` prefixes produce S3Blob — no code change needed here
-    # to flip a single table's parts onto object storage.  storage_join
-    # is URI-aware, so it picks ``/`` for S3 and os.path.join otherwise.
+    # make_blob dispatches on scheme (local path vs s3://).
     blobs: dict[int, Blob] = {
         i: make_blob(storage_join(output_dir, f"part{i}.bin")) for i in range(1, len(ranges) + 1)
     }
@@ -1205,9 +1190,8 @@ def dump_matview(
     LOG.info("\nExporting DDL for materialized view %s...", display)
     export_ddl(conn, schema, matview, pre_data_blob, post_data_blob, snapshot_id)
 
-    # The marker's only job is to exist, so an empty blob is enough.
-    # `discover_parts` on the restore side will notice the marker and
-    # route the directory through the matview-refresh code path.
+    # The marker's only job is to exist; parallel_restore checks for it
+    # to route the directory through the matview-refresh path.
     marker = make_blob(storage_join(output_dir, MATVIEW_MARKER_FILENAME))
     with marker.open_write():
         pass
@@ -1247,7 +1231,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         default=None,
-        help="Optional. Directory for output part files (default: /tmp)",
+        help="Optional. Local directory or s3://bucket/prefix for output (default: /tmp)",
     )
     parser.add_argument(
         "--retries",
@@ -1285,20 +1269,18 @@ def main() -> None:
         # Suppress the Python traceback and exit with a clean code.
         sys.exit(1)
     except psycopg.Error as exc:
-        # Symmetric treatment for control-plane failures: a dropped
-        # snapshot connection, ``pg_export_snapshot()`` returning an
-        # error, or a catalog query racing with concurrent DDL all
-        # raise ``psycopg.Error``.  ``str(exc)`` carries the SQLSTATE
-        # and diagnostic detail; a single ERROR line is cleaner than
-        # the default Python traceback.
+        # Control-plane failures (catalog queries racing with DDL, a
+        # dropped snapshot-holder connection or watchdog/commit error).
+        # ``str(exc)`` carries SQLSTATE and detail; one ERROR line beats
+        # a traceback.  (export_snapshot handles its own errors.)
         LOG.error("ERROR: %s", exc)
         sys.exit(1)
 
 
 def _run_dump(conn: ConnInfo, args: argparse.Namespace) -> None:
     # --- Determine (schema, table) work list -------------------------------
-    # Returns list of (schema, table) pairs and whether this is a
-    # multi-table dump (which uses <output-dir>/<schema>/<table>/ layout).
+    # Builds `work` (list of (schema, table)) and `multi` (True for a
+    # database-level dump, which uses <output-dir>/<schema>/<table>/ layout).
     matview_work: list[tuple[str, str]] = []
     if args.table:
         schema = args.schema or "public"
@@ -1362,7 +1344,9 @@ def _run_dump(conn: ConnInfo, args: argparse.Namespace) -> None:
 
     try:
         if multi:
-            LOG.info("Exporting global pre-data (extensions, types, enums, domains)...")
+            LOG.info(
+                "Exporting global pre-data (extensions, types, enums, domains, standalone functions)..."
+            )
             export_global_pre_data(conn, args.output_dir, snapshot_id)
 
         all_ok = True
@@ -1396,7 +1380,7 @@ def _run_dump(conn: ConnInfo, args: argparse.Namespace) -> None:
                 dump_matview(conn, schema, matview, mv_dir, snapshot_id)
 
         if multi and all_ok and not is_cancelled():
-            LOG.info("\nExporting global post-data (standalone functions, event triggers)...")
+            LOG.info("\nExporting global post-data (event triggers, rules)...")
             export_global_post_data(conn, args.output_dir, snapshot_id)
 
     finally:

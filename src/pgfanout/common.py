@@ -68,7 +68,7 @@ class _JsonFormatter(logging.Formatter):
 
 
 class _TextFormatter(logging.Formatter):
-    """Pass-through formatter that reproduces bare ``print()`` output."""
+    """Pass-through formatter: emits the bare message with no prefix."""
 
     def format(self, record: logging.LogRecord) -> str:
         return record.getMessage()
@@ -77,8 +77,7 @@ class _TextFormatter(logging.Formatter):
 class _LevelRouter(logging.Handler):
     """Route WARNING+ to stderr, INFO and below to stdout.
 
-    Preserves the existing behaviour where ``print()`` goes to stdout
-    and ``print(..., file=sys.stderr)`` goes to stderr.
+    Keeps normal output on stdout and warnings/errors on stderr.
     """
 
     def __init__(self) -> None:
@@ -101,8 +100,8 @@ class _LevelRouter(logging.Handler):
 def setup_logging(log_format: str = "text", log_level: str = "INFO") -> None:
     """Configure the ``backup`` logger.
 
-    In *text* mode WARNING+ goes to stderr, INFO/DEBUG to stdout
-    (matching prior ``print()`` behaviour).  In *json* mode all
+    In *text* mode WARNING+ goes to stderr, INFO/DEBUG to stdout.
+    In *json* mode all
     levels go to stdout as JSON lines.
     """
     handler: logging.Handler
@@ -258,8 +257,8 @@ def check_subprocess_result(
 ) -> None:
     """Log and raise if a subprocess exited with a non-zero code.
 
-    Centralises the error-check pattern used by psql, pg_dump, and
-    pg_restore wrappers so the same logging logic isn't duplicated.
+    Shared by the restore-side ``psql`` / ``pg_restore`` wrappers so the
+    same logging logic isn't duplicated.
     """
     if result.returncode != 0:
         LOG.error("ERROR: %s failed (exit code %d)", label, result.returncode)
@@ -272,8 +271,7 @@ def _format_psql_value(val: object) -> str:
     """Format a single psycopg value to match psql ``-t -A`` output.
 
     NULL → empty string, booleans → ``t``/``f``, everything else → ``str()``.
-    This preserves the output contract callers relied on when ``psql_query``
-    was a subprocess wrapper around ``psql -t -A -c``.
+    Callers rely on this output contract.
     """
     if val is None:
         return ""
@@ -292,7 +290,7 @@ def _format_psql_row(row: tuple) -> str:
 def psql_query(conn: ConnInfo, sql: str) -> str:
     """Execute a query and return rows in psql ``-t -A`` format.
 
-    Output contract (unchanged from the previous subprocess-based impl):
+    Output contract:
 
     * one row per line, trimmed of the trailing newline
     * columns joined with ``|``
@@ -326,11 +324,10 @@ def discover_schemas(conn: ConnInfo) -> list[str]:
 
 
 def discover_tables(conn: ConnInfo, schema: str) -> list[str]:
-    """Return all ordinary table names in *schema*, sorted largest first.
+    """Return all table names in *schema* from ``pg_tables``, largest first.
 
-    Queries ``pg_tables`` and orders by ``pg_relation_size`` descending so
-    the biggest tables are processed first — front-loading work keeps the
-    snapshot holder open for the shortest possible time.
+    Ordered by ``pg_relation_size`` descending so the caller starts the
+    longest copies first.
     """
     sql = (
         "SELECT tablename FROM pg_tables "
@@ -368,12 +365,12 @@ def require_pg_version(conn: ConnInfo, min_major: int, feature: str) -> None:
 def psql_exec(conn: ConnInfo, sql: str) -> None:
     """Execute one or more SQL statements, raising on failure.
 
-    Uses autocommit mode (matching ``psql -c``) so statements that cannot
+    Uses autocommit mode so statements that cannot
     run inside a transaction block — ``CREATE DATABASE``, ``VACUUM``,
     ``ALTER TABLE … SET UNLOGGED`` on some PG versions — still work.
 
-    Supports multi-statement input (``"DROP ...; CREATE ...;"``) the same
-    way ``psql -c`` did, because psycopg forwards the whole string to the
+    Supports multi-statement input (``"DROP ...; CREATE ...;"``) because
+    psycopg forwards the whole string to the
     server when no parameters are bound.
     """
     with tracked_connection(conn.conninfo(), autocommit=True) as pg:
@@ -408,7 +405,7 @@ _conn_lock = threading.RLock()
 
 
 def is_cancelled() -> bool:
-    """True after a SIGINT/SIGTERM has been received."""
+    """True once cancellation was requested (signal or snapshot watchdog)."""
     return _cancel_event.is_set()
 
 
@@ -538,7 +535,8 @@ def cancel_workers() -> None:
 def install_signal_handlers() -> None:
     """Install SIGINT/SIGTERM handlers that gracefully cancel workers.
 
-    First signal: terminates all tracked subprocesses so threads can join.
+    First signal: calls :func:`cancel_workers` — sets the cancel flag,
+    terminates tracked subprocesses, and cancels tracked psycopg queries.
     Second signal: restores the default handler (hard kill).
     """
 
@@ -599,7 +597,7 @@ def run_cancellable(
 # How many bytes to pull off the subprocess stdout at a time.  Small
 # enough that SIGINT cancellation feels responsive, large enough that
 # the per-chunk syscall + S3 multipart-buffer append overhead doesn't
-# dominate.  64 KiB matches boto3's default TransferConfig io_chunksize.
+# dominate.
 _STREAM_CHUNK_SIZE = 64 * 1024
 
 
@@ -608,18 +606,17 @@ _STREAM_CHUNK_SIZE = 64 * 1024
 # subprocess.Popen as ``stdout=`` (or ``stdin=`` on the restore side).
 # Popen does ``dup2(fd, 1)`` in the child, so the subprocess writes to
 # the file via its own libc ``write()`` calls — bypassing every Python
-# byte of our process.  Equivalent to the pre-refactor pattern where
-# ``psql … > part.bin`` shell-redirected output straight to disk.
+# byte of our process.  Equivalent to a shell ``psql … > part.bin``
+# redirect straight to disk.
 #
-# Why it matters: even with ``os.splice`` (Linux's kernel-side zero-
-# copy), our process still ran a Python loop with one iteration per
+# Why it matters: a Python read/write loop runs one iteration per
 # pipe-buffer worth of bytes (~64 KiB by default).  At 128-way / 6 GB/s
 # that's ~100 K loop iterations/s aggregate — all serialising on the
 # GIL for ``total += n`` + threshold check + the optional callback.
 # OS-direct redirection has *zero* per-chunk Python in our process:
 # we Popen, register, drain stderr, wait, surface errors, and that's
-# the entire pipeline.  N workers scale with CPU cores the way the
-# pre-refactor shell-redirected pipeline did.
+# the entire pipeline.  N workers scale with CPU cores like a shell
+# redirect would.
 #
 # Falls back to the original Python read/write loop when the sink is
 # Python-implemented (``_S3MultipartWriter`` for S3 multipart upload,
@@ -630,8 +627,8 @@ _STREAM_CHUNK_SIZE = 64 * 1024
 # Live progress for the OS-direct path: poll ``os.fstat(sink_fd).st_size``
 # every N seconds and feed it to bytes_callback.  Cheap (one fstat per
 # worker per interval) and decoupled from the data path, so the kernel
-# write rate is unaffected.  Half the dump-side progress_monitor poll
-# interval (3 s) so each progress report sees a fresh sample.
+# write rate is unaffected.  A third of the progress_monitor poll
+# interval (PROGRESS_INTERVAL, 3 s) so each report sees a fresh sample.
 _OS_DIRECT_PROGRESS_INTERVAL = 1.0  # seconds
 
 
@@ -758,17 +755,17 @@ def stream_subprocess_to_sink(
     byte count streamed so far.  Used by parallel COPY workers to
     publish live progress into the shared ``bytes_written`` dict that
     :func:`progress_monitor` polls.  The callback must be cheap
-    (typical use: a single dict assignment) and non-raising —
-    exceptions escape through the normal ``try/except BaseException``
-    path and terminate the subprocess, which is usually *not* what you
-    want for a progress counter.
+    (typical use: a single dict assignment) and non-raising.  On the
+    Python fallback path an exception escapes through the
+    ``try/except BaseException`` and terminates the subprocess; on the
+    OS-direct path it runs in the fstat watcher thread, which only
+    catches ``OSError``.  Neither is what you want for a progress counter.
 
     On the OS-direct fast-path the callback is driven by an
     ``os.fstat`` watcher firing once per :data:`_OS_DIRECT_PROGRESS_INTERVAL`
     (1 s by default) plus once at end of stream; on the Python fallback
-    it fires after every ``sink.write``.  Both paths finish with one
-    final callback carrying the true total, so callers that read the
-    counter after the function returns see an exact value.
+    it fires after every ``sink.write``.  The OS-direct path ends with a
+    final ``fstat`` sample, so the counter is exact once it returns.
 
     Implementation: when *sink* exposes a real OS fd (``LocalBlob``
     backs onto an open file) we hand the fd directly to ``Popen`` as
@@ -788,9 +785,8 @@ def stream_subprocess_to_sink(
     if sink_fd is not None:
         # OS-direct fast-path: dup2(sink_fd, 1) in the child via Popen's
         # ``stdout=`` argument.  The subprocess writes straight into the
-        # destination file; we never see the bytes.  Same scaling
-        # characteristics as the pre-refactor `psql > part.bin` shell
-        # redirection.
+        # destination file; we never see the bytes.  Scales like a shell
+        # redirect.
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -957,8 +953,7 @@ def stream_source_to_subprocess(
     if source_fd is not None:
         # OS-direct fast-path: dup2(source_fd, 0) in the child via
         # Popen's ``stdin=`` argument.  The subprocess reads from the
-        # file via its own syscalls; we never touch the bytes.  Same
-        # scaling characteristics as the pre-refactor pipeline.
+        # file via its own syscalls; we never touch the bytes.
         proc = subprocess.Popen(
             cmd,
             stdin=source_fd,
@@ -1072,12 +1067,8 @@ POST_DATA_FILENAME = (
     "post_data.dump"  # CREATE INDEX, PRIMARY KEY, UNIQUE, FK, triggers (pg_dump custom format)
 )
 SEQUENCES_FILENAME = "sequences.sql"  # setval() calls to restore sequence positions
-GLOBAL_PRE_DATA_FILENAME = (
-    "global_pre_data.dump"  # extensions, types, enums, domains (pg_dump custom format)
-)
-GLOBAL_POST_DATA_FILENAME = (
-    "global_post_data.dump"  # standalone functions, event triggers (pg_dump custom format)
-)
+GLOBAL_PRE_DATA_FILENAME = "global_pre_data.dump"  # extensions, types, enums, domains, standalone functions (pg_dump custom format)
+GLOBAL_POST_DATA_FILENAME = "global_post_data.dump"  # event triggers, rules (pg_dump custom format)
 MATVIEW_MARKER_FILENAME = "matview"  # empty marker file: directory is a materialized view
 
 
@@ -1149,8 +1140,8 @@ def load_config(config_path: str | None) -> dict:
     2. ``./pgfanout.toml`` in the current working directory
     3. ``~/.config/pgfanout/pgfanout.toml``
 
-    Returns an empty dict when no config file is found or ``tomllib``
-    is not available (Python < 3.11).
+    Returns an empty dict when no config file is found or neither
+    ``tomllib`` nor ``tomli`` is importable.
 
     Expected TOML layout::
 
@@ -1248,8 +1239,7 @@ def apply_config_defaults(
     # ``hasattr`` guard a typo like ``num_part = 128`` would silently
     # create a new ``args.num_part`` attribute that nothing reads,
     # leaving the actual ``args.num_parts`` at its ``None`` default
-    # (which then collapses to the parser's hardcoded fallback,
-    # typically 1).  Loud warning beats silent misconfiguration over
+    # (so the default applies).  Loud warning beats silent misconfiguration over
     # multi-hour backups.
     for key, val in sect_cfg.items():
         if not hasattr(args, key):
