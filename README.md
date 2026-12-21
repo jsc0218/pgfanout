@@ -6,7 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/pgfanout.svg?logo=pypi&logoColor=white)](https://pypi.org/project/pgfanout/)
 [![Python](https://img.shields.io/pypi/pyversions/pgfanout.svg?logo=python&logoColor=white)](https://pypi.org/project/pgfanout/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%20%7C%2015%20%7C%2016%20%7C%2017%20%7C%2018%20%7C%2019-336791.svg?logo=postgresql&logoColor=white)](#-install)
-[![S3](https://img.shields.io/badge/S3-compatible-569A31.svg?logo=amazons3&logoColor=white)](#-s3-configuration)
+[![S3](https://img.shields.io/badge/S3-compatible-569A31.svg?logo=amazons3&logoColor=white)](https://github.com/jsc0218/pgfanout/blob/main/docs/s3.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/jsc0218/pgfanout/blob/main/LICENSE)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Stars](https://img.shields.io/github/stars/jsc0218/pgfanout?logo=github)](https://github.com/jsc0218/pgfanout/stargazers)
@@ -30,12 +30,10 @@ for logical backups of a PostgreSQL database.
 ## 📚 Contents
 
 - [When to reach for this](#-when-to-reach-for-this)
-- [Architecture at a glance](#-architecture-at-a-glance)
 - [Install](#-install)
 - [Quick start](#-quick-start)
 - [CLI reference](#-cli-reference)
-- [S3 configuration](#-s3-configuration)
-- [Config file](#-config-file)
+- [More documentation](#-more-documentation)
 - [Running the tests](#-running-the-tests)
 
 ## 🎯 When to reach for this
@@ -51,27 +49,12 @@ too slow or does not fit your operational constraints:
   dump on local disk before uploading.  This tool can stream every
   byte directly to S3.
 
-## 🧩 Architecture at a glance
-
-```
-pgfanout-dump                     pgfanout-restore
-─────────────                     ────────────────
-  1. pg_export_snapshot()           1. discover <schema>/<table>/ dirs
-       (psycopg, held open)         2. apply pre_data.sql     (psql -f)
-  2. pg_dump DDL                    3. COPY FROM workers:
-       pg_dump → stream → Blob           Blob → stream → psql FROM STDIN
-  3. TID-range COPY workers:        4. pg_restore post_data.dump
-       psql TO STDOUT → stream → Blob    (indexes + constraints)
-  4. sequences.sql                  5. setval() sequences
-                                    6. global_post_data (event triggers…)
-                                    7. ANALYZE; matviews (create/refresh)
-```
+## 🧩 How it works
 
 A Python control plane (snapshot export, catalog discovery, cancellation) drives
-`psql` subprocesses that move the table data with binary `COPY`, and the same
-pipeline writes to local disk or S3 (for S3 Python relays each chunk to the
-multipart upload). See [docs/architecture.md](docs/architecture.md) for the control
-and data planes, the storage abstraction and the two data paths.
+`psql` subprocesses that move the table data with binary `COPY`; the same pipeline
+writes to local disk or S3. The dump and restore steps, the data path and the storage
+abstraction are in [docs/architecture.md](https://github.com/jsc0218/pgfanout/blob/main/docs/architecture.md).
 
 ## 📦 Install
 
@@ -114,7 +97,7 @@ pgfanout-restore \
 ### S3-compatible object storage
 
 Point `--output-dir` / `--input-dir` at an `s3://` URI and set the AWS
-env vars (see [S3 configuration](#-s3-configuration)):
+env vars (see [S3 configuration](https://github.com/jsc0218/pgfanout/blob/main/docs/s3.md)):
 
 ```bash
 export AWS_ENDPOINT_URL_S3=https://ceph-rgw.example.com:7483
@@ -138,9 +121,7 @@ pgfanout-restore \
 ### Docker
 
 The image has `psql`, `pg_dump`, `pg_restore` and both commands installed, so nothing
-else is needed on the host. Pass the connection password and S3 settings as
-environment variables and run the command with `sh -c 'exec …'` (the shell expands
-`$PGPASSWORD`, and `exec` lets `docker stop` reach pgfanout):
+else is needed on the host:
 
 ```bash
 docker run --rm \
@@ -152,9 +133,9 @@ docker run --rm \
         --output-dir s3://my-bucket/dumps/mydb'
 ```
 
-Restore into a fresh database (`--database mydb_restored`). Local-file mounts, the
-available tags, building the image yourself, matching the PostgreSQL major version
-and memory sizing are in [docs/docker.md](docs/docker.md).
+Restore into a fresh database (`--database mydb_restored`). Use an image whose
+PostgreSQL major version matches your server's. Tags, local-file mounts, building the
+image and memory sizing are in [docs/docker.md](https://github.com/jsc0218/pgfanout/blob/main/docs/docker.md).
 
 ## 🔧 CLI reference
 
@@ -167,7 +148,7 @@ and memory sizing are in [docs/docker.md](docs/docker.md).
 | `--user`        | ✓        |         | DB user with SELECT (dump) / CREATE (restore) |
 | `--password`    | ✓        |         | Or via `password_env = "PGPASSWORD"` in config |
 | `--database`    | ✓        |         |                                               |
-| `--config PATH` |          | auto    | TOML file; see [Config file](#-config-file)    |
+| `--config PATH` |          | auto    | TOML file; see [Config file](https://github.com/jsc0218/pgfanout/blob/main/docs/config.md)    |
 | `--retries N`   |          | `0`     | Per-part retry budget on transient errors     |
 | `--log-format`  |          | `text`  | `text` or `json`                              |
 | `--log-level`   |          | `info`  | `debug`, `info`, `warning` or `error`         |
@@ -203,70 +184,15 @@ The restore is idempotent within a database: each invocation drops and
 recreates its tables before loading. In database-level mode the drop uses
 `CASCADE`, so objects that depend on those tables are dropped too.
 
-## 🪣 S3 configuration
+## 📚 More documentation
 
-All S3 configuration flows through standard AWS environment variables,
-resolved inside `src/pgfanout/storage.py::make_s3_client`.  No flags or
-config keys are involved — this keeps credentials out of TOML files
-and out of `ps` output.
-
-| Env var                          | Purpose                                                         |
-|----------------------------------|-----------------------------------------------------------------|
-| `AWS_ENDPOINT_URL_S3`            | Override endpoint (Ceph RGW, MinIO, LocalStack). AWS users omit |
-| `AWS_S3_ENDPOINT_URL`            | Legacy alias (same behavior)                                    |
-| `AWS_ACCESS_KEY_ID`              | Standard boto3 credential chain                                 |
-| `AWS_SECRET_ACCESS_KEY`          | Standard boto3 credential chain                                 |
-| `AWS_SESSION_TOKEN`              | If using STS / assumed-role credentials                         |
-| `AWS_REGION`                     | Defaults to `us-east-1` when unset (most Ceph/MinIO accept it)  |
-| `AWS_S3_VERIFY_SSL`              | `false` to disable TLS verify, or a path to a CA bundle         |
-| `PGFANOUT_S3_UPLOAD_THREADS`     | Background upload threads per part file, default 2 (below)      |
-| `PGFANOUT_S3_READ_THREADS`       | S3 connections per part file on restore, default 2 (below)      |
-
-`PGFANOUT_S3_UPLOAD_THREADS` (dump) and `PGFANOUT_S3_READ_THREADS` (restore) set how
-many connections work on each part file, so a worker is not held to one S3 stream (0 or
-1 for reads is one plain stream; 0 for uploads is the old serial behaviour; no upper
-limit). Memory per part file is 16 MiB x (threads + 1). The best values depend on the
-hardware, and more is not always faster; [`bench/README.md`](bench/README.md) has
-measured numbers and how to find yours.
-
-A failed upload is aborted on a best-effort basis: if the abort call itself fails (the
-endpoint is down, or `s3:AbortMultipartUpload` is not allowed), the uploaded parts stay
-and keep accruing storage charges, so add a bucket lifecycle rule that aborts incomplete
-multipart uploads.
-
-## 📝 Config file
-
-CLI flags can be defaulted from a TOML config.  Load order (first match wins):
-
-1. `--config /path/to/pgfanout.toml`
-2. `./pgfanout.toml`
-3. `~/.config/pgfanout/pgfanout.toml`
-
-CLI flags always override config values.
-
-```toml
-[connection]
-host = "db.example.com"
-port = "5432"
-user = "backup_user"
-password_env = "PGPASSWORD"    # read from env instead of inlining
-database = "mydb"
-
-[dump]
-num_parts = 8
-output_dir = "s3://my-bucket/dumps/mydb"
-retries = 2
-
-[logging]
-format = "text"
-level = "info"
-
-[restore]
-input_dir = "s3://my-bucket/dumps/mydb"
-index_jobs = 4
-unlogged = false
-retries = 1
-```
+* [S3 configuration](https://github.com/jsc0218/pgfanout/blob/main/docs/s3.md): endpoint, credentials, TLS, upload and read
+  threads, and cleaning up failed multipart uploads. Credentials come from the standard
+  `AWS_*` environment variables, never from flags or the config file.
+* [Config file](https://github.com/jsc0218/pgfanout/blob/main/docs/config.md): default any flag from a `pgfanout.toml`.
+* [Architecture](https://github.com/jsc0218/pgfanout/blob/main/docs/architecture.md): control and data planes, storage, the
+  restore phases.
+* [Docker](https://github.com/jsc0218/pgfanout/blob/main/docs/docker.md), [benchmarks](https://github.com/jsc0218/pgfanout/blob/main/bench/README.md).
 
 ## 🧪 Running the tests
 
@@ -276,7 +202,7 @@ python3 tests/run_local.py      # starts a Postgres container and runs pytest in
 
 or `cd tests && python3 -m pytest -v` against a Postgres you already have
 running. The setup details and the test layout are in
-[tests/README.md](tests/README.md).
+[tests/README.md](https://github.com/jsc0218/pgfanout/blob/main/tests/README.md).
 
 ## 📄 License
 

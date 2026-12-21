@@ -1,8 +1,31 @@
 # Architecture
 
-The [README](../README.md#-architecture-at-a-glance) shows the dump and restore
-steps. This page explains how the pieces fit together, then covers the data plane
-in more detail.
+This page shows the dump and restore steps, explains how the pieces fit together,
+then covers the data plane in more detail.
+
+## Dump and restore steps
+
+```
+pgfanout-dump                          pgfanout-restore (database level)
+─────────────                          ────────────────
+  1. pg_export_snapshot()                0.  global_pre_data.dump
+       (psycopg, held open)                  (extensions, types, enums),
+  2. pg_dump DDL                             then create schemas
+       pg_dump → stream → Blob           1.  per table: drop, create from
+       (global_pre_data.dump,                pre_data.sql, then COPY FROM workers:
+        pre_data.sql, post_data.dump,        Blob → stream → psql FROM STDIN
+        global_post_data.dump)           2a. pg_restore post_data.dump:
+  3. TID-range COPY workers:                 PKs, indexes, unique constraints
+       psql TO STDOUT → stream → Blob    2b. foreign keys (after all PKs)
+  4. sequences.sql                       2c. setval() sequences
+                                         2d. global_post_data.dump
+                                             (event triggers, standalone rules)
+                                         3.  ANALYZE
+                                         4.  materialized views
+                                             (create, refresh, index, analyze)
+```
+
+Single-table mode runs only the per-table steps (no global files, one table).
 
 ## Control plane and data plane
 
@@ -106,7 +129,7 @@ per-chunk `bytes_callback` updates. This is also the path used by tests that
 hand in `io.BytesIO`.
 
 For S3 the writer also overlaps reading and uploading: full parts are sent on
-background threads (`PGFANOUT_S3_UPLOAD_THREADS`, see the README), so the
+background threads (`PGFANOUT_S3_UPLOAD_THREADS`, see [S3 configuration](s3.md)), so the
 reader can keep draining `psql` while a part is on the wire. At most that many
 parts are in flight, which bounds RAM per file.
 A failed upload is raised on a later write or at close, and the multipart

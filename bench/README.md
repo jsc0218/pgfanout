@@ -82,7 +82,7 @@ python3 bench/sweep_report.py s3-sweep.json
 
 - Run `bench.py` with the Python of a pgfanout install, because it needs
   `boto3`. The endpoint, region and credentials come from the same `AWS_*`
-  variables pgfanout reads (see the README's S3 section).
+  variables pgfanout reads (see [docs/s3.md](../docs/s3.md)).
 - Only pgfanout variants work: `pg_dump` cannot write to S3.
 - Every run writes under its own random `PREFIX/bench-<id>/` and deletes it
   afterwards, including unfinished multipart uploads, so it never touches
