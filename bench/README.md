@@ -204,7 +204,7 @@ schedule.
 The S3 leg uses a local versitygw (a POSIX-backed S3 gateway; pinned release,
 HTTPS with a self-signed certificate, data on `/mnt`) in place of S3, with
 `bench.py --storage` running the base and the PR against it. HTTPS matters
-because boto3 only wraps each part in its trailing-checksum encoding over TLS.
+because over HTTPS pgfanout sends parts with an unsigned payload, the path being benchmarked.
 It catches breakage and large slowdowns in the S3 read and write paths, but the
 runner's 2 physical cores (with hyper-threads) are shared by Postgres, `psql`,
 pgfanout and the server, so a dump to S3 scales little beyond 2 jobs and a

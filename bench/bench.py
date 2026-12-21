@@ -473,7 +473,7 @@ def main() -> None:
     ap.add_argument(
         "--no-stabilize",
         action="store_true",
-        help="leave server checkpoint settings alone and skip the pre-run checkpoint",
+        help="leave all server settings alone (no tuning, no fsync change, no pre-run checkpoint)",
     )
     ap.add_argument(
         "--keep-fsync",

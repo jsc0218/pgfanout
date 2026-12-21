@@ -11,8 +11,8 @@ Two backends are provided:
 * :class:`S3Blob` — streaming multipart upload / ``GetObject`` download (one stream, or
   parallel ranged GETs for a restore) against any S3-compatible endpoint (AWS, Ceph RGW,
   MinIO, ...).
-  Does not touch local disk — useful for stateless compute nodes and
-  for tables too large to stage.
+  Does not touch local disk (except :func:`localize`, which stages an S3 blob in a
+  temp file) — useful for stateless compute nodes and for tables too large to stage.
 
 The client for :class:`S3Blob` is configured via environment variables
 (see :func:`make_s3_client`) so the same credentials flow works for
@@ -260,12 +260,12 @@ def make_s3_client(
        * ``AWS_S3_VERIFY_SSL`` — ``false`` disables TLS verification
          (useful for Ceph with self-signed certs).  A path to a CA
          bundle is also accepted.  Default: verify.
-       * ``AWS_ACCESS_KEY_ID`` / ``AWS_SECRET_ACCESS_KEY`` — boto3's
-         standard credential chain; we only read them explicitly if
-         the caller passes them.
+       * ``AWS_ENDPOINT_URL`` — also read, only to decide payload signing
+         (see :func:`_payload_signing_off`); not used as the endpoint.
 
-    3. boto3's default credential / config chain (``~/.aws/*``,
-       instance metadata, etc.).
+    3. boto3's default credential / config chain (``AWS_ACCESS_KEY_ID`` /
+       ``AWS_SECRET_ACCESS_KEY``, ``~/.aws/*``, instance metadata, etc.);
+       we read credentials ourselves only if the caller passes them.
 
     Import of ``boto3`` is deferred so a local-only invocation of the
     tool doesn't pay for the dependency on startup.
@@ -397,7 +397,7 @@ class _S3MultipartWriter:
             return 0
         # Feed the buffer one part at a time instead of appending all of *data*
         # first, so a large write cannot grow it past part_size. Part boundaries
-        # are the same as before; a short tail stays in the buffer until the
+        # do not depend on the write sizes; a short tail stays in the buffer until the
         # next write or close.
         with memoryview(data) as view:
             pos = 0
@@ -489,8 +489,8 @@ class _S3MultipartWriter:
     def _abort_once_uploads_finish(self) -> None:
         """Failure cleanup: wait for in-flight parts, then abort the upload.
 
-        Never raises (apart from the abort call itself), so the failure being
-        handled is the one the caller sees, and the abort always runs, and runs
+        Swallows any ``Exception`` (only a ``BaseException`` such as Ctrl-C can
+        escape), so the failure being handled is the one the caller sees, and the abort always runs, and runs
         only after no part is still on the wire.
         """
         try:
@@ -507,8 +507,8 @@ class _S3MultipartWriter:
         lifecycle rule removes them.
 
         Idempotent: clears ``_upload_id`` so repeat calls from overlapping
-        error paths (e.g. an ``UploadPartCopy`` failure followed by an
-        ``__exit__`` trying to clean up) don't double-abort.
+        error paths (e.g. ``_abort_once_uploads_finish`` or the empty-blob
+        ``put_object`` failing after an abort in ``__exit__``) don't double-abort.
         """
         if self._upload_id is None:
             return
@@ -740,9 +740,9 @@ class S3Blob(Blob):
     path) reads over several connections with ranged GETs instead.
 
     The client is constructed once via :func:`make_s3_client` (or passed
-    in, which tests use).  Construction does one network round-trip at
-    most (for ``size()`` / ``exists()`` / ``delete()``); the rest happen
-    only when the open_* context manager is entered.
+    in, which tests use).  Construction does no network I/O; the client is
+    created lazily on first use, and requests happen in ``size()`` /
+    ``exists()`` / ``delete()`` and when an open_* reader or writer is used.
     """
 
     def __init__(
@@ -786,7 +786,7 @@ class S3Blob(Blob):
         )
 
     def open_read(self) -> BinaryIO:
-        """Return a chunked streaming reader (a boto3 ``StreamingBody``).
+        """Return a chunked streaming reader over ``GetObject``'s body.
 
         ``read(n)`` pulls only *n* bytes, so a restore never materialises
         the whole object in memory.
@@ -850,9 +850,9 @@ def _is_not_found(exc: BaseException) -> bool:
       HTTP status 404.
     * boto3 get_object / delete_object on AWS → ClientError with code
       ``NoSuchKey``.
-    * Ceph RGW tends to match AWS verbatim, but older versions have
-      been known to ship ``NoSuchBucket`` for missing buckets even
-      when the key is the real problem.
+    * Some S3-compatible stores (e.g. Ceph RGW) return ``NotFound``.
+    * ``NoSuchBucket`` is deliberately not matched: a missing bucket is a
+      real error, not a missing key.
     """
     # Avoid the import-time cost of botocore.exceptions on local-only
     # invocations by doing a lazy isinstance-ish match.
@@ -1027,15 +1027,13 @@ def localize(blob: Blob) -> Iterator[str]:
       blob, so callers must not ``unlink`` it.
     * any other backend (today: :class:`S3Blob`) — stream the blob into
       a :class:`tempfile.NamedTemporaryFile`, yield its path, and delete
-      the temp file on exit.  The download uses the same chunked reader
-      as the dump pipeline so gigabyte-sized DDL archives don't balloon
-      Python's RSS.
+      the temp file on exit.  The download streams through
+      ``blob.open_read()`` in chunks so a large archive never sits in memory.
 
     The context manager always cleans up its own temp file, including
     on exceptions — the caller never needs to handle deletion.
     """
     if isinstance(blob, LocalBlob):
-        # Reuse the real file — no need to copy.  ``uri`` is the path.
         yield blob.uri
         return
 

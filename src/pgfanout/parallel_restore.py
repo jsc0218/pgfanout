@@ -51,7 +51,8 @@ Storage targets:
     ``AWS_S3_VERIFY_SSL=false`` for self-signed certificates).
 
 Parameters:
-    Required:  --host, --user, --password, --database, --input-dir
+    Required (CLI or config file; see --config):
+               --host, --user, --password, --database, --input-dir
     Optional:  --port          (default: 5432)
                --table         (single-table mode; omit for database-level)
                --schema        (single-table mode only; default: 'public')
@@ -75,7 +76,8 @@ Database-level mode (omit --table):
     Auto-detects the <schema>/<table>/ layout produced by a
     database-level dump (discovery uses ``list_objects_v2`` with
     ``Delimiter='/'`` for S3 URIs).  Restores in phases:
-      Phase 0  — global pre-data (extensions, types, enums, domains)
+      Phase 0  — global pre-data (extensions, types, enums, domains,
+               standalone functions) + schema creation
       Phase 1  — load all tables (data only, no indexes)
       Phase 2a — PKs, indexes, unique constraints (no FKs)
       Phase 2b — FK constraints (after all PKs exist)
@@ -127,12 +129,8 @@ from .storage import Blob, is_dir, is_file, list_dir, localize, make_blob
 from .storage import join as storage_join
 
 # Chunk size used when streaming a part blob into psql's stdin for
-# COPY FROM STDIN.  Large enough to amortise per-write pipe-syscall
-# overhead; small enough that :func:`is_cancelled`-aware helpers in
-# ``stream_source_to_subprocess`` still react to SIGINT within a few
-# milliseconds (the subprocess is terminated directly by the signal
-# handler — chunk size only bounds the "how much extra gets written
-# before EOF propagates" window).
+# COPY FROM STDIN.  Amortises per-write pipe-syscall overhead;
+# cancellation does not depend on it (cancel_workers SIGTERMs psql).
 RESTORE_CHUNK_SIZE = 1 << 20  # 1 MiB
 
 # ---------------------------------------------------------------------------
@@ -204,8 +202,9 @@ def discover_dump_dirs(input_dir: str) -> list[tuple[str, str, str]]:
 def apply_ddl(conn: ConnInfo, ddl: Blob) -> None:
     """Execute a pg_dump-produced plain-SQL DDL script via ``psql -f``.
 
-    Used for the pre-data section (CREATE TABLE).  Post-data is in
-    pg_dump custom format and restored via ``restore_post_data()``.
+    Used for plain-SQL scripts (pre-data CREATE TABLE, sequences,
+    matview pre-data).  Post-data is in pg_dump custom format and
+    restored via ``restore_table_post_data()``.
 
     The DDL may live in S3 or on local disk — :func:`storage.localize`
     hides the difference.  For local blobs the script is streamed
@@ -229,7 +228,7 @@ def _run_pg_restore(
 ) -> None:
     """Low-level ``pg_restore`` invocation on an already-local dump file.
 
-    Kept separate from :func:`restore_post_data` so callers that already
+    Kept separate from :func:`restore_table_post_data` so callers that already
     hold a localized path (e.g. after running ``pg_restore -l`` for TOC
     filtering) don't download the blob twice.  When *jobs* > 1,
     ``pg_restore -j N`` builds independent indexes / constraints in
@@ -329,9 +328,8 @@ def copy_part(
     what avoids the GIL-serialised throughput collapse we observed with
     psycopg's ``cursor.copy().write()`` loop in multi-threaded restores.
 
-    ``-q -v ON_ERROR_STOP=1`` suppresses stray command tags (psql's
-    stdout is redirected to ``DEVNULL`` anyway) and turns any
-    server-side error into a non-zero exit.  ``conn.psql_args()``
+    ``ON_ERROR_STOP=1`` turns any server-side error into a non-zero
+    exit.  ``conn.psql_args()``
     already supplies ``-X`` so no ``~/.psqlrc`` can interfere.
 
     Atomicity: ``psql`` runs the COPY in its own implicit transaction
@@ -350,16 +348,14 @@ def copy_part(
     for the "Found N part files" log).  Passing it in avoids a
     per-worker ``HeadObject`` round-trip on S3-backed restores —
     without the hint we'd issue N HEADs in parallel every time a set
-    of parts is launched, just to print each part's size in the
-    "Starting" log line.  Zero means "unknown, stat it here".  The size also goes
+    of parts is launched, just to log each part's size.  Zero means
+    "unknown, stat it here".  The size also goes
     to :meth:`storage.Blob.open_stream`, so the parallel S3 reader needs no
     ``HeadObject`` of its own.
     """
     size = size_hint if size_hint else source.size()
     LOG.info("[part %d] %s (%.1f MB)", part_index, source.uri, size / 1e6)
 
-    # qtable comes from qualified_name() which double-quotes both
-    # schema and table; no injection risk from string-embedding it.
     # Two separate -c options rather than one "SET ...; COPY ..." string: some
     # psql releases (seen with 17.11) abort a COPY FROM STDIN that follows
     # another statement in the same -c with "unexpected COPY_IN result".
@@ -417,8 +413,8 @@ def copy_part(
                 "error": str(exc),
             }
     except OSError as exc:
-        # Local read failure (missing file, permission denied, ...) or
-        # an S3 network error while streaming the part into the pipe.
+        # Local read failure (missing file, permission denied, ...) or an
+        # S3 short read / changed object while streaming the part.
         elapsed = time.time() - start
         LOG.error(
             "[part %d] FAILED after %.1fs (I/O): %s",
@@ -457,9 +453,8 @@ def progress_monitor(
     Holds **one** psycopg connection for the entire monitor lifetime
     and reuses it across every poll, instead of going through
     :func:`psql_query` (which opens, authenticates, and closes a fresh
-    connection per call).  At ``PROGRESS_INTERVAL = 3s`` over a
-    multi-hour restore that's ~1200 unnecessary connect/auth round-
-    trips on a remote PG — invisible on a local socket but measurable
+    connection per call).  At ``PROGRESS_INTERVAL = 3s`` that's
+    ~1200 unnecessary connect/auth round-trips per hour on a remote PG — invisible on a local socket but measurable
     against managed services (RDS, Aurora, Cloud SQL) and brief but real
     contention against ``max_connections`` on a 128-way restore.
 
@@ -626,10 +621,8 @@ def restore_table_data(
         LOG.info("\nNo part files found — %s is empty.", display_table)
         return True
 
-    # Stat each blob exactly once — for S3Blob, .size() is a HeadObject
-    # round-trip, so calling it both here and inside the per-part log
-    # loop below would double the HEAD calls per table (N+1 → 2N) for
-    # purely cosmetic logging.
+    # Stat each blob once (S3 .size() is a HeadObject); sizes are reused
+    # below and passed to copy_part as size_hint.
     part_sizes = [blob.size() for blob in parts]
     total_bytes = sum(part_sizes)
     LOG.info(
@@ -769,10 +762,11 @@ def restore_table_post_data(
     skip_fk: bool = False,
     only_fk: bool = False,
 ) -> None:
-    """Phase 2: Apply post-data DDL (indexes, constraints) via pg_restore.
+    """Apply post-data DDL (indexes, constraints) via pg_restore.
 
-    Called after *all* tables have their data loaded (Phase 1) so that
-    foreign-key constraints referencing other tables can be validated.
+    Called after the table's data is loaded (database-level mode: after
+    *all* tables, so foreign-key constraints referencing other tables
+    can be validated; also used per matview in Phase 4).
 
     In database-level mode, this is called in two sub-phases:
       *skip_fk=True*  — PKs, indexes, unique constraints (Phase 2a)
@@ -925,7 +919,7 @@ def restore_global_pre_data(conn: ConnInfo, input_dir: str) -> None:
     """Apply database-wide pre-data objects (extensions, types, enums, domains).
 
     No-op when the dump was created without global pre-data (e.g. a
-    single-table dump or a dump produced before this feature existed).
+    single-table dump).
     """
     dump_blob = make_blob(storage_join(input_dir, GLOBAL_PRE_DATA_FILENAME))
     if dump_blob.exists():
@@ -943,7 +937,7 @@ def restore_global_post_data(conn: ConnInfo, input_dir: str) -> None:
 
 
 def analyze_table(conn: ConnInfo, schema: str, table: str) -> None:
-    """Phase 3: Run ANALYZE to update table statistics."""
+    """Run ANALYZE to update table statistics."""
     qtable = qualified_name(schema, table)
     display_table = f"{schema}.{table}"
     LOG.info("\nRunning ANALYZE %s...", display_table)
@@ -1106,8 +1100,8 @@ def _phase_4_matviews(
     Can't COPY FROM into a mat-view — must use REFRESH to populate.
 
     Known limitation — matview-to-matview dependencies:
-        ``matview_work`` is iterated in the order produced by
-        ``discover_matviews``, which is alphabetical per schema.  When
+        ``matview_work`` is built in ``_restore_database`` from the
+        sorted dump-directory listing, i.e. alphabetical per schema.  When
         a matview's defining ``SELECT`` references *another* matview
         (chained matviews) and the dependent name sorts before the
         parent name, the CREATE pass below tries to build the dependent
@@ -1213,7 +1207,7 @@ def _restore_database(conn: ConnInfo, args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Parallel COPY-FROM restore of part files into a PostgreSQL table",
+        description="Parallel COPY-FROM restore of part files into PostgreSQL table(s)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add_connection_args(parser)
@@ -1230,7 +1224,9 @@ def main() -> None:
         "Omit to restore all tables from the directory layout.",
     )
     parser.add_argument(
-        "--input-dir", default=None, help="Required. Directory containing dump output"
+        "--input-dir",
+        default=None,
+        help="Required. Local directory or s3://bucket/prefix containing dump output",
     )
     parser.add_argument(
         "--index-jobs",
@@ -1281,8 +1277,7 @@ def main() -> None:
     install_signal_handlers()
 
     # CalledProcessError from psql / pg_restore wrappers already has its
-    # stderr logged at ERROR by check_subprocess_result / run_cancellable
-    # — letting the exception bubble to Python's default handler would
+    # stderr logged at ERROR by check_subprocess_result — letting the exception bubble to Python's default handler would
     # tack a traceback onto the end, burying the useful error under
     # stack-frame noise.  Catch at the top level and exit(1) cleanly.
     #
