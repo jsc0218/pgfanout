@@ -34,7 +34,7 @@ one image per major version you run.
 
 ## Run
 
-Pass the S3 settings as environment variables (see the README's S3 section) and run
+Pass the S3 settings as environment variables (see [S3 configuration](s3.md)) and run
 the tool as the command:
 
 ```bash
@@ -60,8 +60,8 @@ shutdown handlers, which cancel the snapshot connections and try to abort any
 multipart upload in progress. That is best effort: if the stop timeout
 (`docker stop -t`, 10 s by default) expires first or the abort fails, the parts stay
 in the bucket, so also add a lifecycle rule that aborts incomplete multipart uploads
-(see the README's S3 section).
+(see [S3 configuration](s3.md)).
 
 Give the container a memory limit that covers `--num-parts` times the per-part-file
-memory (see the [README's S3 section](../README.md#-s3-configuration)), plus some
+memory (see [S3 configuration](s3.md#threads-per-part-file)), plus some
 headroom.
