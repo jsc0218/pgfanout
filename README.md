@@ -32,6 +32,7 @@ for logical backups of a PostgreSQL database.
 - [When to reach for this](#-when-to-reach-for-this)
 - [Install](#-install)
 - [Quick start](#-quick-start)
+  - [Docker](#docker)
 - [CLI reference](#-cli-reference)
 - [More documentation](#-more-documentation)
 - [Running the tests](#-running-the-tests)
