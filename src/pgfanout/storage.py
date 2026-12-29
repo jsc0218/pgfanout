@@ -848,10 +848,8 @@ def _is_not_found(exc: BaseException) -> bool:
     * delete_object normally succeeds for absent keys; ``NoSuchKey`` is
       matched in case a backend raises it.
     * Some S3-compatible stores (e.g. Ceph RGW) return ``NotFound``.
-    * ``NoSuchBucket`` is not matched by code, but S3 returns it with HTTP
-      404, so the status fallback below treats a missing bucket as not
-      found too (``exists()`` is False, ``size()`` is 0, and ``delete()``
-      swallows a missing bucket).
+    * ``NoSuchBucket`` also has HTTP status 404. Propagate it so a missing
+      bucket cannot be mistaken for an absent key.
     """
     # Avoid the import-time cost of botocore.exceptions on local-only
     # invocations by doing a lazy isinstance-ish match.
@@ -862,6 +860,8 @@ def _is_not_found(exc: BaseException) -> bool:
         err = resp.get("Error", {})
         code = err.get("Code")
         status = resp.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if code == "NoSuchBucket":
+        return False
     return code in ("404", "NoSuchKey", "NotFound") or status == 404
 
 
