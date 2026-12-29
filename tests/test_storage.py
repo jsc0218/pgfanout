@@ -206,6 +206,25 @@ def test_s3_blob_exists_true_and_false():
     assert S3Blob("b", "missing", client=client).exists() is False
 
 
+@pytest.mark.parametrize(
+    ("method", "operation"),
+    [("size", "head_object"), ("exists", "head_object"), ("delete", "delete_object")],
+)
+def test_s3_blob_propagates_missing_bucket(method, operation):
+    client, stub = _stub_client()
+    stub.add_client_error(
+        operation,
+        service_error_code="NoSuchBucket",
+        http_status_code=404,
+        expected_params={"Bucket": "missing", "Key": "k"},
+    )
+    blob = S3Blob("missing", "k", client=client)
+    with pytest.raises(ClientError) as exc:
+        getattr(blob, method)()
+    assert exc.value.response["Error"]["Code"] == "NoSuchBucket"
+    stub.assert_no_pending_responses()
+
+
 def test_s3_blob_size_propagates_non_404_errors():
     """A permission error must NOT be silently swallowed as size==0."""
     client, stub = _stub_client()
